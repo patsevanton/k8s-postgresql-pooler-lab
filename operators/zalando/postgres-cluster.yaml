@@ -1,0 +1,165 @@
+# PostgreSQL-кластер под управлением Zalando Postgres Operator 2.0.3.
+#
+#   kubectl create namespace postgresql-lab
+#   kubectl apply -f operators/zalando/postgres-cluster.yaml
+#
+# numberOfInstances: 3 — три пода Spilo, Patroni выбирает лидера и хранит
+# состояние в Kubernetes. Пароль пользователя lab оператор генерирует сам:
+# секрет lab.zalando.credentials.postgresql.acid.zalan.do.
+
+apiVersion: acid.zalan.do/v1
+kind: postgresql
+metadata:
+  name: zalando
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  teamId: postgres
+  numberOfInstances: 3
+
+  postgresql:
+    # Spilo 18:4.1-p2 несёт PostgreSQL 18.3; версия задаётся мажором.
+    version: "18"
+    parameters:
+      # 400 соединений: с запасом на 160 клиентов прямого пути и до 180
+      # серверных соединений пулера (3 реплики × 60).
+      max_connections: "400"
+      shared_buffers: "1GB"
+
+  volume:
+    # 20 ГиБ: нагрузочный профиль пишет сотни мегабайт за минуты.
+    size: 20Gi
+    # Класс задаём явно: default StorageClass в кластере — yc-network-hdd.
+    storageClass: yc-network-ssd
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 1Gi
+    limits:
+      # 3 CPU: прежний лимит 2 CPU упирался в процессор primary на профиле
+      # 160 клиентов. 4 GiB: 400 соединений и 1 GiB shared_buffers.
+      cpu: "3"
+      memory: 4Gi
+
+  # Прикладной пользователь и база. Пароль и строка подключения появятся в
+  # секрете, который создаст оператор.
+  users:
+    lab:
+      - createdb
+  databases:
+    lab: lab
+
+  # Встроенный пулер оператора: pgbouncer в трёх репликах, сервис
+  # zalando-pooler:5432. Оператор сам создаёт роль pooler и схему
+  # pooler с функцией user_lookup в базе lab; приложение ходит пользователем
+  # lab. Клиентские соединения к пулеру только по TLS (client_tls_sslmode =
+  # require в образе), поэтому нужен sslmode=require.
+  #
+  # session, а не transaction (дефолт оператора): у Percona пулер работает в
+  # session, и для сравнения одинаковых сценариев все четыре варианта
+  # используют session. Transaction ломает состояние сессии и подготовленные
+  # выражения — это отдельный прогон.
+  #
+  # PDB для пулера оператор не создаёт: enable_pod_disruption_budget касается
+  # только подов Spilo. Бюджет пулера (maxUnavailable: 1) добавлен отдельным
+  # манифестом poddisruptionbudget-pooler.yaml. Ресурсы заданы явно: дефолт
+  # чарта — 500m/100Mi на реплику, пулеру столько не нужно.
+  enableConnectionPooler: true
+  connectionPooler:
+    numberOfInstances: 3
+    mode: session
+    schema: pooler
+    user: pooler
+    # Оператор делит max_db_connections на число реплик и берёт половину:
+    # 540 / 3 / 2 = 90 серверных соединений на реплику, 270 всего. Прежние
+    # 360 давали 60 на реплику, и 240 клиентов в session-режиме получали бы
+    # query_wait_timeout.
+    maxDBConnections: 540
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi
+
+  patroni:
+    # Синхронная репликация: подтверждённая запись есть минимум на двух узлах.
+    # Одна реплика sync, вторая принимает WAL асинхронно; при потере sync-роли
+    # Patroni переводит на неё оставшуюся реплику, а вернувшаяся снова
+    # становится async. strict включён: если sync-реплики нет совсем, запись
+    # останавливается, а не уходит молча в async.
+    synchronous_mode: true
+    synchronous_mode_strict: true
+    synchronous_node_count: 1
+
+  # Экспортёра метрик в Spilo нет, поэтому добавляем его sidecar'ом. Отдельный
+  # под не подходит: postgres_exporter ходит в PostgreSQL на localhost:5432,
+  # а из другого пода этот адрес указывает на сам себя. Пароль берём из
+  # секрета суперпользователя, который оператор создаёт сам; для прода нужна
+  # отдельная роль с pg_monitor.
+  sidecars:
+    - name: postgres-exporter
+      image: quay.io/prometheuscommunity/postgres-exporter:v0.20.1
+      ports:
+        - name: exporter
+          containerPort: 9187
+          protocol: TCP
+      env:
+        # Spilo включает SSL и по умолчанию кладёт в pg_hba.conf
+        # `hostnossl ... reject` (ALLOW_NOSSL не выставлен), поэтому без TLS
+        # экспортёр не подключится. Сертификат самоподписанный, но sslmode=require
+        # его не проверяет — только шифрует.
+        - name: DATA_SOURCE_URI
+          value: "localhost:5432/postgres?sslmode=require"
+        - name: DATA_SOURCE_USER
+          value: "postgres"
+        - name: DATA_SOURCE_PASS
+          valueFrom:
+            secretKeyRef:
+              name: postgres.zalando.credentials.postgresql.acid.zalan.do
+              key: password
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 128Mi
+
+  # Толерации сокращают окно 300 с после отказа узла: 15 с для unreachable,
+  # 60 с для not-ready. Зональный PVC при отказе всей зоны всё равно не
+  # переедет, выигрыш — отказ одного узла внутри живой зоны.
+  tolerations:
+    - key: node.kubernetes.io/unreachable
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 15
+    - key: node.kubernetes.io/not-ready
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 60
+    - key: node.kubernetes.io/network-unavailable
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 15
+
+  # По одному поду в каждой зоне и на каждом узле. Селектор по cluster-name
+  # обязателен: application: spilo стоит у всех кластеров Zalando в namespace.
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          application: spilo
+          cluster-name: zalando
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          application: spilo
+          cluster-name: zalando

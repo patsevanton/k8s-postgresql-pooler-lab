@@ -42,3 +42,13 @@ terraform.rc
 # Optional: ignore plan files saved before destroying Terraform configuration
 # Uncomment the line below if you want to ignore planout files.
 # planout
+
+# Отчёты и байткод e2e-прогона: в отчётах адреса подов и узлов стенда.
+e2e/artifacts/
+
+# Заполненные параметры бэкапов: имя бакета и статический ключ.
+operators/backup/s3-configmap.yaml
+operators/backup/s3-secret.yaml
+operators/percona/backup-pgbackrest-secret.yaml
+__pycache__/
+*.pyc

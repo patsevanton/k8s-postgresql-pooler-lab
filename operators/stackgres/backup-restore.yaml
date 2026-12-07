@@ -1,0 +1,68 @@
+# Восстановление бэкапа StackGres в новый кластер.
+#
+# `initialData.restore.fromBackup.name` — имя SGBackup в том же namespace.
+# `pointInTimeRecovery.restoreToTimestamp` задаёт момент времени; без него
+# восстанавливается состояние на конец выбранного бэкапа.
+#
+# Новый кластер получает свой путь в бакете: StackGres строит его по имени
+# кластера, поэтому WAL источника не перезаписываются. Конфигурация
+# `configurations.backups` нужна восстановленному кластеру, чтобы читать WAL
+# из того же SGObjectStorage.
+#
+#   export BACKUP_NAME="stackgres-backup"
+#   export RESTORE_TARGET_TIME="2026-12-06T12:00:00Z"
+#   envsubst < operators/stackgres/backup-restore.yaml | kubectl apply -f -
+#
+# После проверки кластер удаляется:
+#
+#   kubectl delete sgcluster stackgres-restore -n postgresql-lab
+
+apiVersion: stackgres.io/v1
+kind: SGCluster
+metadata:
+  name: stackgres-restore
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+    app.kubernetes.io/component: backup-restore
+spec:
+  instances: 1
+
+  postgres:
+    version: "18.7"
+
+  sgInstanceProfile: stackgres
+  configurations:
+    sgPostgresConfig: stackgres
+    sgPoolingConfig: stackgres
+    backups:
+      - sgObjectStorage: stackgres-s3
+        retention: 30
+
+  pods:
+    persistentVolume:
+      size: 10Gi
+      storageClass: yc-network-ssd
+    resources:
+      containers:
+        patroni:
+          requests:
+            cpu: 100m
+            memory: 1Gi
+          limits:
+            cpu: "2"
+            memory: 4Gi
+        pgbouncer:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+
+  initialData:
+    restore:
+      fromBackup:
+        name: ${BACKUP_NAME}
+        pointInTimeRecovery:
+          restoreToTimestamp: "${RESTORE_TARGET_TIME}"

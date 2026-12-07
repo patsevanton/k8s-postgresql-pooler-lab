@@ -1,0 +1,54 @@
+# Восстановление бэкапа CloudNativePG (плагин Barman Cloud) в новый кластер.
+#
+# Кластер-источник остаётся нетронутым: восстановление идёт в
+# `cnpg-restore` из ObjectStore, который наполнял исходный кластер.
+# WAL-архивация у восстановленного кластера не включается: ему не нужен
+# собственный ObjectStore, а писать в хранилище источника нельзя.
+#
+#   export RESTORE_TARGET_TIME="2026-12-06T12:00:00Z"
+#   envsubst < operators/cnpg/backup-restore-barman.yaml | kubectl apply -f -
+#
+# `serverName` в externalClusters — имя сервера Barman, то есть имя исходного
+# кластера: плагин складывает бэкап в каталог с этим именем.
+#
+# После проверки кластер удаляется:
+#
+#   kubectl delete cluster cnpg-restore -n postgresql-lab
+
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: cnpg-restore
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+    app.kubernetes.io/component: backup-restore
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
+
+  storage:
+    storageClass: yc-network-ssd
+    size: 10Gi
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+
+  bootstrap:
+    recovery:
+      source: cnpg
+      recoveryTarget:
+        targetTime: ${RESTORE_TARGET_TIME}
+
+  externalClusters:
+    - name: cnpg
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: cnpg-s3
+          serverName: cnpg

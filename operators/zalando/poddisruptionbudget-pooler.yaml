@@ -1,0 +1,25 @@
+# PDB для пулера Zalando. Оператор создаёт бюджет только подам Spilo
+# (enable_pod_disruption_budget), а поды db-connection-pooler остаются без
+# него, поэтому бюджет добавлен отдельным манифестом.
+#
+# maxUnavailable: 1 при трёх репликах оставляет живыми минимум два пода:
+# minAvailable: 1 разрешил бы вытеснить два из трёх.
+#
+#   kubectl apply -f operators/zalando/poddisruptionbudget-pooler.yaml
+#
+# Селектор по меткам deployment пулера, а не Spilo: иначе лидер попадёт под
+# два PDB и eviction будет отклоняться.
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zalando-pooler
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      application: db-connection-pooler
+      connection-pooler: zalando-pooler

@@ -1,0 +1,28 @@
+# Параметры бакета для бэкапов. Значения одинаковы для всех четырёх
+# вариантов; операторы читают их по-разному:
+#
+#   CloudNativePG — ObjectStore/BackupConfig ссылается на Secret, а endpoint
+#                  и bucket рендерятся в CR;
+#   Zalando      — значения попадают в spec.env кластера;
+#   Percona      — backup-секция CR и Secret с s3.conf;
+#   StackGres    — SGObjectStorage и путь в SGCluster.
+#
+# Файл — пример: скопируйте его в s3-configmap.yaml, подставьте свой бакет
+# и примените. Сам s3-configmap.yaml в .gitignore, потому что имя бакета
+# относится к инфраструктуре каталога.
+#
+#   cp operators/backup/s3-configmap.example.yaml operators/backup/s3-configmap.yaml
+#   kubectl apply -f operators/backup/s3-configmap.yaml
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pg-backup-s3
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+data:
+  S3_ENDPOINT: "https://storage.yandexcloud.net"
+  S3_BUCKET: "REPLACE_WITH_BUCKET"
+  S3_REGION: "ru-central1"
+  S3_PREFIX: "postgresql-lab"

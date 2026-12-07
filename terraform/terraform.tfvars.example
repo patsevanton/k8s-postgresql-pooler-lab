@@ -1,0 +1,20 @@
+# Скопируйте в terraform.tfvars и поправьте под себя.
+# terraform.tfvars уже в .gitignore.
+
+# folder_id = "b1gxxxxxxxxxxxxxxxx"
+
+cluster_name       = "postgres-pooler-e2e"
+zone               = "ru-central1-d"
+node_zones         = ["ru-central1-d", "ru-central1-a", "ru-central1-e"]
+kubernetes_version = "1.35"
+# По два узла в каждой зоне ADE: отказ узла не равен отказу зоны.
+node_count         = 6
+node_cores         = 4
+node_memory        = 32
+
+# Ограничьте Kubernetes API своим адресом.
+# admin_cidrs = ["203.0.113.10/32"]
+
+# allow_ssh_from_admin = true
+# node_preemptible     = true
+# node_count           = 8

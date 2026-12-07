@@ -1,0 +1,41 @@
+# Настройка встроенного PgBouncer StackGres. Пулер — sidecar в поде с базой,
+# а не отдельный Deployment: сервис stackgres:5432 идёт через Envoy
+# в PgBouncer этого же пода. Порт 5433 в сервисе — репликация, не клиентский.
+#
+# session — значение по умолчанию PgBouncer; у Zalando в дефолте CR стоит
+# transaction, поэтому для одинаковых условий замера режим
+# задан явно и здесь. Пул — 180 серверных соединений на PgBouncer primary-пода:
+# запись идёт только через него, реплики в клиентском пути не участвуют.
+# max_connections = 400 оставляет запас на прямые клиентские подключения и
+# нагрузочный профиль.
+#
+#   kubectl apply -f operators/stackgres/pooling-config.yaml
+
+apiVersion: stackgres.io/v1
+kind: SGPoolingConfig
+metadata:
+  name: stackgres
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  pgBouncer:
+    pgbouncer.ini:
+      pgbouncer:
+        pool_mode: session
+        # Запись идёт через сервис primary, то есть в PgBouncer только одного
+        # пода, а не в три отдельных пулера, как у остальных вариантов. 240
+        # клиентов нагрузочного профиля держат по серверному соединению
+        # (pool_mode = session). Прежний пул 180 покрывал профиль из 160
+        # клиентов, но 240 оставил бы 60 в очереди до query_wait_timeout.
+        # 270 покрывает профиль и служебный запас.
+        default_pool_size: "270"
+        # Клиентских соединений на один sidecar тоже должно хватать: дефолт
+        # PgBouncer — 100, а профиль открывает 240.
+        max_client_conn: "400"
+        # pgbench и writer ставят statement_timeout/lock_timeout в startup
+        # options. PgBouncer по умолчанию отвергает незнакомые параметры и
+        # отвечает "unsupported startup parameter in options". track_* велит
+        # пулеру учитывать их в рамках клиентской сессии, как и у остальных
+        # вариантов, где пулер эти параметры принимает.
+        track_extra_parameters: statement_timeout,lock_timeout

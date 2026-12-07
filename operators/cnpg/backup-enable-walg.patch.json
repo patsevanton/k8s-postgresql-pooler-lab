@@ -1,0 +1,13 @@
+{
+  "spec": {
+    "plugins": [
+      {
+        "name": "cnpg-extensions.yandex.cloud",
+        "isWALArchiver": true,
+        "parameters": {
+          "backupConfig": "cnpg-s3"
+        }
+      }
+    ]
+  }
+}

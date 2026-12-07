@@ -1,0 +1,167 @@
+# Алерты на состояние репликации PostgreSQL для VMAgent/vmalert.
+#
+# Штатные алерты чарта покрывают Kubernetes и VictoriaMetrics, но не отвечают
+# на вопросы стенда: жив ли PostgreSQL, есть ли синхронная реплика и не
+# отстала ли она. Правила ниже опираются на метрики, которые уже отдают
+# экспортёры из monitoring/scrapes.yaml:
+#
+#   * CloudNativePG — cnpg_collector_up, cnpg_collector_sync_replicas,
+#     cnpg_pg_replication_lag, cnpg_pg_replication_streaming_replicas;
+#   * Zalando, Percona — pg_up, pg_replication_lag_seconds;
+#   * StackGres — pg_up, pg_replication_lag;
+#   * Patroni (Zalando, Percona, StackGres) — patroni_sync_standby из
+#     monitoring/scrapes.yaml.
+#
+#   kubectl apply -f monitoring/alerts.yaml
+#
+# Пороги: 1 минута для «нет sync-реплики» и «postgres down» — это дольше
+# одного цикла скрейпа (30 с) и не ловит одиночный пропуск; 10 секунд лага
+# на 5 минут — запись уже страдает, но короткий всплеск при checkpoint или
+# вакууме не поднимает алерт.
+
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: postgresql-lab
+  namespace: vmks
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  groups:
+    - name: postgresql-lab.replication
+      rules:
+        - alert: PostgresExporterDown
+          expr: |
+            max by (namespace, pod, cluster) (
+              pg_up{namespace="postgresql-lab"} == 0
+            )
+          for: 1m
+          labels:
+            severity: critical
+            component: postgresql
+          annotations:
+            summary: "PostgreSQL exporter недоступен: {{ $labels.pod }}"
+            description: >-
+              postgres_exporter не может опросить PostgreSQL больше минуты.
+              Проверьте под и его логи: kubectl -n {{ $labels.namespace }}
+              describe pod {{ $labels.pod }}.
+
+        - alert: CloudNativePGExporterDown
+          expr: |
+            max by (namespace, pod, cluster) (
+              cnpg_collector_up{namespace="postgresql-lab"} == 0
+            )
+          for: 1m
+          labels:
+            severity: critical
+            component: postgresql
+          annotations:
+            summary: >-
+              CloudNativePG instance manager недоступен: {{ $labels.pod }}
+            description: >-
+              Встроенный экспортёр CloudNativePG не опрашивает PostgreSQL
+              больше минуты. Проверьте статус кластера: kubectl -n
+              {{ $labels.namespace }} get cluster {{ $labels.cluster }}.
+
+        # Патрон: у не-sync реплик patroni_sync_standby = 0, поэтому
+        # `metric < 1` по подам даёт 0 даже когда sync-роль есть, и алерт
+        # горит всегда. Сравниваем максимум по кластеру: 1 — sync есть.
+        - alert: PostgresNoSyncReplica
+          expr: |
+            (
+              max by (namespace) (
+                cnpg_collector_sync_replicas{
+                  namespace="postgresql-lab", value="observed"
+                } == 0
+              )
+              and on (namespace)
+              max by (namespace) (
+                cnpg_collector_sync_replicas{
+                  namespace="postgresql-lab", value="expected"
+                } > 0
+              )
+            )
+            or
+            max by (namespace, scope) (
+              patroni_sync_standby{namespace="postgresql-lab"}
+            ) < 1
+          for: 1m
+          labels:
+            severity: critical
+            component: postgresql
+          annotations:
+            summary: >-
+              Нет синхронной реплики: {{ or $labels.scope $labels.namespace }}
+            description: >-
+              При strict sync запись остановлена: коммит не может подтвердиться
+              без sync-реплики. Проверьте pg_stat_replication и
+              synchronous_standby_names на primary.
+
+        - alert: PostgresReplicaLagHigh
+          expr: |
+            max by (namespace, pod) (
+              pg_replication_lag{namespace="postgresql-lab"} > 10
+            )
+            or
+            max by (namespace, pod) (
+              pg_replication_lag_seconds{namespace="postgresql-lab"} > 10
+            )
+            or
+            max by (namespace, pod) (
+              cnpg_pg_replication_lag{namespace="postgresql-lab"} > 10
+            )
+          for: 5m
+          labels:
+            severity: warning
+            component: postgresql
+          annotations:
+            summary: "Реплика отстаёт больше 10 с: {{ $labels.pod }}"
+            description: >-
+              Replay lag выше 10 секунд дольше пяти минут. Смотрите
+              pg_stat_replication (write/flush/replay_lag) и
+              pg_stat_wal_receiver; при включённом WAL-архиве проверьте, не
+              добирает ли реплика WAL из S3 (issue #67).
+
+        - alert: PostgresReplicationStreamDown
+          expr: |
+            max by (namespace, pod) (
+              pg_replication_lag{namespace="postgresql-lab"} > 60
+            )
+            or
+            max by (namespace, pod) (
+              pg_replication_lag_seconds{namespace="postgresql-lab"} > 60
+            )
+            or
+            max by (namespace, pod) (
+              cnpg_pg_replication_lag{namespace="postgresql-lab"} > 60
+            )
+          for: 2m
+          labels:
+            severity: critical
+            component: postgresql
+          annotations:
+            summary: "Репликация встала: {{ $labels.pod }}"
+            description: >-
+              Лаг больше минуты дольше двух минут: это уже не всплеск.
+              Проверьте pg_stat_wal_receiver, receive_lsn и replay_lsn.
+
+        # Метрика выставляется на всех подах CloudNativePG и у реплик равна
+        # нулю, поэтому `< 1` по подам горит всегда; сравнение идёт по
+        # максимуму кластера — он и есть число streaming-реплик у primary.
+        - alert: PostgresNoStreamingReplica
+          expr: |
+            max by (namespace) (
+              cnpg_pg_replication_streaming_replicas{
+                namespace="postgresql-lab"
+              }
+            ) < 1
+          for: 2m
+          labels:
+            severity: critical
+            component: postgresql
+          annotations:
+            summary: >-
+              У primary нет streaming-реплик: {{ $labels.namespace }}
+            description: >-
+              CloudNativePG видит ноль streaming-реплик. Проверьте сеть между
+              подами и статус кластера; при strict sync запись стоит.
