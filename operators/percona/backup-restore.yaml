@@ -1,0 +1,83 @@
+# Восстановление бэкапа Percona Operator for PostgreSQL в новый кластер.
+#
+# Оператор поддерживает клонирование с точкой во времени через
+# `dataSource.postgresCluster`: источник берётся из CR исходного кластера,
+# репозиторий — из `repoName`. Новый кластер получает собственный каталог в
+# том же бакете, поэтому история WAL источника не перезаписывается.
+#
+# `--target` принимает время в формате pgBackRest (`YYYY-MM-DD HH:MM:SS+00`).
+# Манифест рендерится из окружения:
+#
+#   export S3_BUCKET="$(terraform -chdir=terraform output -raw backup_bucket)"
+#   export S3_ENDPOINT="$(terraform -chdir=terraform output -raw backup_s3_endpoint)"
+#   export S3_REGION="ru-central1"
+#   export RESTORE_TARGET_TIME="2026-12-06 12:00:00+00"
+#   envsubst < operators/percona/backup-restore.yaml | kubectl apply -f -
+#
+# После проверки кластер удаляется:
+#
+#   kubectl delete perconapgcluster percona-restore -n postgresql-lab
+
+apiVersion: pgv2.percona.com/v2
+kind: PerconaPGCluster
+metadata:
+  name: percona-restore
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+    app.kubernetes.io/component: backup-restore
+spec:
+  crVersion: 3.1.1
+  image: docker.io/percona/percona-distribution-postgresql:18.7.1-2
+  imagePullPolicy: IfNotPresent
+  postgresVersion: 18
+  port: 5432
+
+  dataSource:
+    postgresCluster:
+      clusterName: percona
+      repoName: repo1
+      options:
+        - "--type=time"
+        - "--target=${RESTORE_TARGET_TIME}"
+
+  instances:
+    - name: instance1
+      replicas: 1
+
+      resources:
+        requests:
+          cpu: 100m
+          memory: 1Gi
+        limits:
+          cpu: "2"
+          memory: 4Gi
+
+      dataVolumeClaimSpec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: yc-network-ssd
+        resources:
+          requests:
+            storage: 10Gi
+
+  users:
+    - name: lab
+      databases:
+        - lab
+
+  backups:
+    enabled: true
+    pgbackrest:
+      configuration:
+        - secret:
+            name: percona-pgbackrest-s3
+      global:
+        repo1-s3-uri-style: path
+        repo1-path: /postgresql-lab/percona
+      repos:
+        - name: repo1
+          s3:
+            bucket: "${S3_BUCKET}"
+            endpoint: "${S3_ENDPOINT}"
+            region: "${S3_REGION}"

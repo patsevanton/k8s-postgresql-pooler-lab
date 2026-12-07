@@ -1,0 +1,35 @@
+# Хранилище бэкапов StackGres в Object Storage.
+#
+# StackGres работает с S3-совместимыми сервисами через тип `s3Compatible`:
+# путь в бакете оператор строит сам по имени кластера, поэтому отдельного
+# префикса в CR нет. `enablePathStyleAddressing` обязателен для Object
+# Storage: виртуальный стиль `bucket.endpoint` здесь не подходит.
+#
+# Значения ${S3_*} подставляются из ConfigMap `pg-backup-s3`.
+#
+#   kubectl apply -f operators/stackgres/object-storage.yaml
+#   kubectl patch sgcluster stackgres -n postgresql-lab --type=merge \
+#     -p "$(cat operators/stackgres/backup-cluster.patch.json)"
+
+apiVersion: stackgres.io/v1beta1
+kind: SGObjectStorage
+metadata:
+  name: stackgres-s3
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  type: s3Compatible
+  s3Compatible:
+    bucket: "${S3_BUCKET}"
+    endpoint: "${S3_ENDPOINT}"
+    region: "${S3_REGION}"
+    enablePathStyleAddressing: true
+    awsCredentials:
+      secretKeySelectors:
+        accessKeyId:
+          name: pg-backup-s3
+          key: AWS_ACCESS_KEY_ID
+        secretAccessKey:
+          name: pg-backup-s3
+          key: AWS_SECRET_ACCESS_KEY

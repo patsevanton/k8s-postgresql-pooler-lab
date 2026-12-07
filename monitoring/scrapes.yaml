@@ -1,0 +1,175 @@
+# Скрейпы PostgreSQL-метрик для VMAgent из VictoriaMetrics K8s Stack.
+#
+# Чарт ставит VMAgent с selectAllByDefault: true, поэтому он подхватывает
+# VMPodScrape из любого namespace. Кладём их в vmks — рядом с агентом, чтобы
+# отбор не зависел от того, как настроены селекторы VMAgent. У каждого объекта
+# namespaceSelector выбирает поды в postgresql-lab — по одному VMPodScrape на
+# вариант.
+#
+# Экспортёр у каждого варианта разный:
+#   * cnpg     — встроенный instance manager на 9187, порт metrics;
+#   * zalando  — sidecar postgres-exporter, порт exporter;
+#   * percona  — sidecar postgres-exporter, порт metrics;
+#   * stackgres — встроенный prometheus-postgres-exporter, порт pgexporter.
+#
+# Отдельно скрейпится REST API Patroni: только он отдаёт
+# patroni_sync_standby, по которому видно, осталась ли у strict-sync
+# кластера синхронная реплика. У Zalando это HTTP 8008, у Percona — HTTPS
+# 8008 с самоподписанным сертификатом, у StackGres — HTTP 8009.
+#
+#   kubectl apply -f monitoring/scrapes.yaml
+
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: cnpg
+  namespace: vmks
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgresql-lab
+  selector:
+    matchLabels:
+      cnpg.io/cluster: cnpg
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 25s
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: zalando
+  namespace: vmks
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgresql-lab
+  selector:
+    matchLabels:
+      application: spilo
+      cluster-name: zalando
+  podMetricsEndpoints:
+    - port: exporter
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 25s
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: percona
+  namespace: vmks
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgresql-lab
+  selector:
+    matchLabels:
+      postgres-operator.crunchydata.com/cluster: percona
+      postgres-exporter: "true"
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 25s
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: stackgres
+  namespace: vmks
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgresql-lab
+  selector:
+    matchLabels:
+      app: StackGresCluster
+      stackgres.io/cluster-name: stackgres
+  podMetricsEndpoints:
+    - port: pgexporter
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 25s
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: zalando-patroni
+  namespace: vmks
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgresql-lab
+  selector:
+    matchLabels:
+      application: spilo
+      cluster-name: zalando
+  podMetricsEndpoints:
+    - targetPort: 8008
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 25s
+# PGO не объявляет 8008 в containerPorts, поэтому pod-скрейп этого порта
+# отбрасывается фильтром по declared port. Headless-сервис даёт эндпоинты
+# подов на 8008, и VMServiceScrape собирает Patroni по ним.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: percona-patroni
+  namespace: postgresql-lab
+  labels:
+    app: percona-patroni
+spec:
+  clusterIP: None
+  selector:
+    postgres-operator.crunchydata.com/cluster: percona
+    postgres-operator.crunchydata.com/data: postgres
+  ports:
+    - name: patroni
+      port: 8008
+      targetPort: 8008
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: percona-patroni
+  namespace: vmks
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgresql-lab
+  selector:
+    matchLabels:
+      app: percona-patroni
+  endpoints:
+    - port: patroni
+      scheme: https
+      tlsConfig:
+        insecureSkipVerify: true
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 25s
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: stackgres-patroni
+  namespace: vmks
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgresql-lab
+  selector:
+    matchLabels:
+      app: StackGresCluster
+      stackgres.io/cluster-name: stackgres
+      stackgres.io/cluster: "true"
+  podMetricsEndpoints:
+    - targetPort: 8009
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 25s

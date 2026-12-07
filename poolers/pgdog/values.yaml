@@ -1,0 +1,123 @@
+# PgDog — внешний пулер вместо встроенного pgBouncer оператора.
+#
+# Установка (пароль пользователя lab берётся из секрета CloudNativePG, поэтому
+# в репозитории его нет):
+#
+#   helm repo add pgdogdev https://helm.pgdog.dev
+#   helm repo update
+#   PASSWORD="$(kubectl get secret cnpg-lab -n postgresql-lab \
+#     -o jsonpath='{.data.password}' | base64 -d)"
+#   helm upgrade --install pgdog pgdogdev/pgdog \
+#     --version v0.99 -n postgresql-lab \
+#     -f poolers/pgdog/values.yaml \
+#     --set-string users[0].password="$LAB_PW"
+#
+# Клиент ходит на pgdog:6432 (а не 5432): у pgBouncer порт совпадает с
+# PostgreSQL, у PgDog — нет. Сервис выбирает один из подов пулера, каждый под
+# держит свой пул к primary.
+#
+# Почему чарт, а не манифесты: чарт уже собирает pgdog.toml и users.toml из
+# values, отдаёт Deployment, Service, PDB и spread. Свои манифесты пришлось бы
+# обновлять вслед за upstream, и они разошлись бы с его схемой конфигурации.
+
+image:
+  repository: ghcr.io/pgdogdev/pgdog
+  # Тег, а не latest: appVersion чарта v0.99 — v0.1.63.
+  tag: v0.1.63
+  pullPolicy: IfNotPresent
+
+# Три реплики — столько же, сколько подов с данными и реплик pgBouncer
+# у вариантов стенда.
+replicas: 3
+port: 6432
+
+# session, как у встроенных пулеров в стенде: клиент держит серверное
+# соединение до отключения. transaction — отдельный сценарий, он ломает
+# состояние сессии и подготовленные выражения.
+poolerMode: session
+
+# 3 реплики × 90 = 270 серверных соединений: нагрузочный профиль открывает
+# 240 клиентов, и в session-режиме каждый занимает соединение до конца
+# сессии. max_connections = 400 у кластера оставляет запас на прямые
+# подключения.
+defaultPoolSize: 90
+
+# Клиентский TLS. PgBouncer в стенде принимает клиентов только по TLS, а
+# клиенты ходят с sslmode=require, поэтому самоподписанный сертификат нужен и
+# внешнему пулеру. Сертификат генерирует чарт; в pgdog.toml он попадает как
+# tls_certificate/tls_private_key.
+tlsGenerateSelfSignedCert: true
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    # Столько же, сколько у pgBouncer в CR операторов: 200m не хватало на TLS
+    # и 160 клиентских сессий.
+    cpu: "1"
+    memory: 512Mi
+
+# Healthcheck-порт даёт HTTP-probe: без него под считается готовым сразу
+# после старта контейнера, хотя пул к primary ещё не поднят.
+healthcheckPort: 8080
+startupProbe:
+  httpGet:
+    path: /health
+    port: 8080
+  periodSeconds: 2
+  failureThreshold: 30
+readinessProbe:
+  httpGet:
+    path: /health
+    port: 8080
+  periodSeconds: 5
+livenessProbe:
+  httpGet:
+    path: /health
+    port: 8080
+  periodSeconds: 10
+  failureThreshold: 6
+
+# По одному поду в каждой зоне. Чарт добавляет своё правило по зоне с
+# ScheduleAnyway, но наше идёт следом с DoNotSchedule и решает: под, которому
+# не хватило места, лучше оставить Pending, чем посадить рядом с другим подом
+# пулера и потерять зону целиком.
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: pgdog
+        app.kubernetes.io/instance: pgdog
+
+# maxUnavailable: 1, а не дефолтное чарта minAvailable: 1: при трёх репликах
+# minAvailable: 1 разрешает вытеснить сразу два пода и оставить один, а
+# maxUnavailable: 1 держит живыми минимум два и не ослабляется при росте
+# числа реплик.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: null
+  maxUnavailable: 1
+
+# Куда пулер ходит. По умолчанию — primary CloudNativePG: пилотный вариант
+# (issue #72), остальные варианты подставляют свой сервис primary через
+# --set databases[0].host=....
+#
+# Читающие запросы здесь тоже идут на primary намеренно: стенд сравнивает
+# пулеры, а не read/write split. Раздача чтения по репликам включится
+# отдельным сценарием, когда появится второй адрес.
+databases:
+  - name: lab
+    host: cnpg-rw.postgresql-lab.svc.cluster.local
+    port: 5432
+    poolSize: 90
+    poolerMode: session
+
+users:
+  - name: lab
+    database: lab
+    poolSize: 90
+    poolerMode: session
+    # password подставляет установка: --set-string users[0].password=...

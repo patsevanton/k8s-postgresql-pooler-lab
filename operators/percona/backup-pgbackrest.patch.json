@@ -1,0 +1,30 @@
+{
+  "spec": {
+    "backups": {
+      "enabled": true,
+      "pgbackrest": {
+        "configuration": [
+          {
+            "secret": {
+              "name": "percona-pgbackrest-s3"
+            }
+          }
+        ],
+        "global": {
+          "repo1-s3-uri-style": "path",
+          "repo1-path": "/postgresql-lab/percona"
+        },
+        "repos": [
+          {
+            "name": "repo1",
+            "s3": {
+              "bucket": "${S3_BUCKET}",
+              "endpoint": "${S3_ENDPOINT}",
+              "region": "${S3_REGION}"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

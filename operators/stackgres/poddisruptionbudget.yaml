@@ -1,0 +1,23 @@
+# StackGres не создаёт PDB для SGCluster сам. Добавляем один бюджет на поды
+# данных: при трёх подах maxUnavailable: 1 разрешает вытеснить один под и
+# сохраняет кворум Patroni. Отдельный бюджет пулеру не нужен: PgBouncer —
+# sidecar в этих же подах и вытесняется вместе с ними. Как и у остальных
+# вариантов, PDB ограничивает только добровольное вытеснение при drain,
+# к отказу зоны он не относится.
+#
+#   kubectl apply -f operators/stackgres/poddisruptionbudget.yaml
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: stackgres
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: StackGresCluster
+      stackgres.io/cluster-name: stackgres
+      stackgres.io/cluster: "true"

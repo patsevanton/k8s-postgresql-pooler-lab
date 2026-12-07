@@ -1,0 +1,13 @@
+{
+  "spec": {
+    "configurations": {
+      "backups": [
+        {
+          "sgObjectStorage": "stackgres-s3",
+          "cronSchedule": "0 3 * * *",
+          "retention": 30
+        }
+      ]
+    }
+  }
+}

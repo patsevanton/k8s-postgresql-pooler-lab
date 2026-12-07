@@ -1,0 +1,59 @@
+# Zalando Postgres Operator 2.0.3: Spilo + Patroni, настоящий автоматический
+# failover с распределённым консенсусом.
+#
+# Установка:
+#   helm repo add postgres-operator-charts \
+#     https://opensource.zalando.com/postgres-operator/charts/postgres-operator
+#   helm repo update
+#   helm install postgres-operator postgres-operator-charts/postgres-operator \
+#     --version 2.0.3 -n postgres-operator --create-namespace \
+#     -f helm/zalando/values.yaml
+#
+# Кластер — operators/zalando/postgres-cluster.yaml.
+
+image:
+  registry: ghcr.io
+  repository: zalando/postgres-operator
+  tag: v2.0.3
+  pullPolicy: IfNotPresent
+
+configTarget: OperatorConfigurationCRD
+
+configGeneral:
+  enable_crd_registration: true
+  # Spilo 18:4.1-p2 — образ по умолчанию чарта 2.0.3. Внутри PostgreSQL 18.3:
+  # точный минор задаёт сборка Spilo, отдельного тега на каждый патч нет.
+  docker_image: ghcr.io/zalando/spilo-18:4.1-p2
+  # PGVERSION=18 вместо правки postgresql.bin_dir в SPILO_CONFIGURATION.
+  enable_pgversion_env_var: true
+  # Ограничений на число инстансов нет: в CR стоит 3.
+  min_instances: -1
+  max_instances: -1
+
+configKubernetes:
+  # PDB оператор создаёт сам: minAvailable: 1 на под мастера (spilo-role: master).
+  # У мастера expectedPods: 1, поэтому eviction лидера запрещён
+  # (disruptionsAllowed: 0) и drain узла с лидером требует switchover.
+  enable_pod_disruption_budget: true
+  # PVC удаляются вместе с CR: иначе после удаления namespace остаются диски CSI.
+  enable_persistent_volume_claim_deletion: true
+  # Anti-affinity не включаем: разложение по зонам задано в CR через
+  # topologySpreadConstraints.
+  enable_pod_antiaffinity: false
+  pod_management_policy: ordered_ready
+
+configPostgresPodResources:
+  default_cpu_request: 100m
+  default_cpu_limit: "2"
+  default_memory_request: 1Gi
+  default_memory_limit: 4Gi
+  min_cpu_limit: 100m
+  min_memory_limit: 1Gi
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 300m
+    memory: 256Mi

@@ -1,0 +1,24 @@
+# PDB для pgBouncer-пулера CloudNativePG. Оператор бюджет подам пулера не
+# создаёт — только подам данных, — поэтому он добавлен отдельным манифестом.
+#
+# maxUnavailable: 1, а не minAvailable: 1: при трёх репликах minAvailable: 1
+# разрешает вытеснить сразу два пода и оставить один, а maxUnavailable: 1
+# держит живыми минимум два и не ослабляется при росте числа реплик.
+#
+#   kubectl apply -f operators/cnpg/poddisruptionbudget-pooler.yaml
+#
+# PDB ограничивает только добровольное вытеснение при drain, к отказу зоны
+# он не относится.
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cnpg-pooler
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      cnpg.io/poolerName: cnpg-pooler

@@ -1,0 +1,76 @@
+# Бэкапы CloudNativePG через плагин Barman Cloud.
+#
+# Встроенный `barmanObjectStore` в CR здесь намеренно не используется: в
+# CloudNativePG 1.30 он оставлен для совместимости, а развитие перешло к
+# CNPG-I плагинам. Плагин живёт в namespace оператора (`cnpg-system`) и
+# требует cert-manager.
+#
+# Установка плагина (один раз на кластер):
+#
+#   kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml
+#   kubectl apply -f https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml
+#
+# Плагину нужен доступ к Object Storage. Ключи и регион лежат в общем
+# Secret `pg-backup-s3` (operators/backup/s3-secret.example.yaml):
+# `s3Credentials.region` в ObjectStore — тоже ссылка на Secret, а не значение
+# из ConfigMap, поэтому в Secret есть отдельный ключ AWS_REGION.
+#
+#   kubectl apply -f operators/backup/s3-configmap.yaml
+#   kubectl apply -f operators/backup/s3-secret.yaml
+#   kubectl apply -f operators/cnpg/backup-barman.yaml
+#
+# Затем кластер подключается к хранилищу merge-патчем
+# (operators/cnpg/backup-enable-barman.patch.json):
+#
+#   kubectl patch cluster cnpg -n postgresql-lab --type=merge -p \
+#     '{"spec":{"plugins":[{"name":"barman-cloud.cloudnative-pg.io","isWALArchiver":true,"parameters":{"barmanObjectName":"cnpg-s3"}}]}}'
+#
+# Разовый бэкап создаётся CR Backup (после того как плагин подключён):
+#
+#   kubectl apply -f - <<EOF
+#   apiVersion: postgresql.cnpg.io/v1
+#   kind: Backup
+#   metadata:
+#     name: cnpg-backup
+#     namespace: postgresql-lab
+#   spec:
+#     cluster:
+#       name: cnpg
+#     method: plugin
+#     pluginConfiguration:
+#       name: barman-cloud.cloudnative-pg.io
+#   EOF
+#
+# Значения ${S3_ENDPOINT}, ${S3_BUCKET}, ${S3_REGION} и ${S3_PREFIX} берутся
+# из ConfigMap `pg-backup-s3` (operators/backup/s3-configmap.example.yaml) и
+# подставляются перед применением, например через envsubst.
+
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: cnpg-s3
+  namespace: postgresql-lab
+  labels:
+    app.kubernetes.io/part-of: postgresql-lab
+spec:
+  configuration:
+    destinationPath: s3://${S3_BUCKET}/${S3_PREFIX}/cnpg/barman
+    endpointURL: ${S3_ENDPOINT}
+    # Object Storage — S3-совместимый сервис: виртуальный стиль
+    # `bucket.endpoint` для него не подходит.
+    s3AddressingStyle: path
+    s3Credentials:
+      accessKeyId:
+        name: pg-backup-s3
+        key: AWS_ACCESS_KEY_ID
+      secretAccessKey:
+        name: pg-backup-s3
+        key: AWS_SECRET_ACCESS_KEY
+      region:
+        name: pg-backup-s3
+        key: AWS_REGION
+    wal:
+      compression: gzip
+    data:
+      compression: gzip
+  retentionPolicy: 30d

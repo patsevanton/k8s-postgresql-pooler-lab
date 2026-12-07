@@ -1,0 +1,44 @@
+{
+  "spec": {
+    "env": [
+      {
+        "name": "WALG_S3_PREFIX",
+        "value": "s3://${S3_BUCKET}/${S3_PREFIX}/zalando"
+      },
+      {
+        "name": "AWS_ENDPOINT",
+        "value": "${S3_ENDPOINT}"
+      },
+      {
+        "name": "AWS_REGION",
+        "value": "${S3_REGION}"
+      },
+      {
+        "name": "AWS_S3_FORCE_PATH_STYLE",
+        "value": "true"
+      },
+      {
+        "name": "WALG_DISABLE_S3_SSE",
+        "value": "true"
+      },
+      {
+        "name": "AWS_ACCESS_KEY_ID",
+        "valueFrom": {
+          "secretKeyRef": {
+            "name": "pg-backup-s3",
+            "key": "AWS_ACCESS_KEY_ID"
+          }
+        }
+      },
+      {
+        "name": "AWS_SECRET_ACCESS_KEY",
+        "valueFrom": {
+          "secretKeyRef": {
+            "name": "pg-backup-s3",
+            "key": "AWS_SECRET_ACCESS_KEY"
+          }
+        }
+      }
+    ]
+  }
+}
