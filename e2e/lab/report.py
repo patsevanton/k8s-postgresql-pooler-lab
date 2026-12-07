@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -168,13 +168,13 @@ def _value(value: Any) -> str:
 
 def _short_metrics(metrics: dict[str, Any]) -> str:
     preferred = (
-        "t_primary_changed_s",
-        "t_first_write_s",
-        "t_first_write_pooler_s",
-        "writes_lost",
-        "lost_total",
-        "loss_ratio",
-        "recovery_s",
+        "tps",
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "failed",
+        "t_write_after_kill_s",
+        "pooler_kind",
     )
     parts = []
     for key in preferred:
@@ -186,4 +186,4 @@ def _short_metrics(metrics: dict[str, Any]) -> str:
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")

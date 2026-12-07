@@ -1,0 +1,169 @@
+# PgDog как внешний пулер перед ванильным PostgreSQL.
+#
+# Это шаблон: перед применением подставьте значения. e2e делает это сам
+# (`python3 run.py pooler --pooler pgdog`), вручную — через envsubst:
+#
+#   export PG_NAMESPACE=postgresql-lab
+#   export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.63
+#   export PGDOG_REPLICAS=3
+#   export PG_UPSTREAM_HOST=pg-0.postgresql-lab.svc.cluster.local
+#   export PGDOG_USER_CREDENTIAL="$(kubectl get secret pg-lab \
+#     -n postgresql-lab -o jsonpath='{.data.password}' | base64 -d | jq -Rs .)"
+#   envsubst < poolers/pgdog/pgdog.yaml | kubectl apply -f -
+#
+# PGDOG_USER_CREDENTIAL — пароль, уже закодированный как JSON-строка
+# (`jq -Rs .`): экранирование JSON и TOML для кавычек и обратных косых черт
+# совпадает, поэтому пароль с спецсимволами не ломает users.toml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgdog-config
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdog
+    app.kubernetes.io/instance: pgdog
+data:
+  pgdog.toml: |
+    [general]
+    host = "0.0.0.0"
+    port = 6432
+    # По одному серверному соединению на клиента: профиль стенда держит
+    # постоянные сессии, поэтому session честнее transaction.
+    pooler_mode = "session"
+    default_pool_size = 90
+    min_pool_size = 1
+    # HTTP /health для readiness и liveness: без него под готов сразу после
+    # старта процесса, хотя пул к PostgreSQL ещё не поднят.
+    healthcheck_port = 8080
+    connect_timeout = 5_000
+    checkout_timeout = 10_000
+    log_level = "info"
+
+    [[databases]]
+    name = "lab"
+    host = "${PG_UPSTREAM_HOST}"
+    port = 5432
+    database_name = "lab"
+    role = "primary"
+    pooler_mode = "session"
+    pool_size = 90
+
+  users.toml: |
+    [[users]]
+    name = "lab"
+    database = "lab"
+    password = ${PGDOG_USER_CREDENTIAL}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgdog
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdog
+    app.kubernetes.io/instance: pgdog
+spec:
+  replicas: ${PGDOG_REPLICAS}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgdog
+      app.kubernetes.io/instance: pgdog
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgdog
+        app.kubernetes.io/instance: pgdog
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: pgdog
+          image: ${PGDOG_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command: ["pgdog"]
+          args:
+            - --config
+            - /etc/pgdog/pgdog.toml
+            - --users
+            - /etc/pgdog/users.toml
+          ports:
+            - name: postgres
+              containerPort: 6432
+            - name: health
+              containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pgdog
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: pgdog-config
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgdog
+              app.kubernetes.io/instance: pgdog
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgdog
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdog
+    app.kubernetes.io/instance: pgdog
+spec:
+  selector:
+    app.kubernetes.io/name: pgdog
+    app.kubernetes.io/instance: pgdog
+  ports:
+    - name: postgres
+      port: 6432
+      targetPort: postgres
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pgdog
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdog
+    app.kubernetes.io/instance: pgdog
+spec:
+  # maxUnavailable: 1 держит живыми минимум два пода при трёх репликах и не
+  # ослабляется при росте числа реплик, в отличие от minAvailable: 1.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgdog
+      app.kubernetes.io/instance: pgdog

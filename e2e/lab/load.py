@@ -1,14 +1,14 @@
-"""Нагрузочный профиль pgbench через сервис primary.
+"""Нагрузочный профиль pgbench через сервис экземпляра или пулер.
 
 Профиль отвечает на вопрос «что стенд держит на нагрузке», а не «переживает
-ли он отказ»: отказ проверяет `rpo` и сценарии Chaos Mesh. pgbench держит
+ли он отказ»: репликации и failover в этом стенде нет. pgbench держит
 постоянные соединения, готовит операторы (`-M prepared`) и пишет один INSERT
 на транзакцию, поэтому TPS и перцентили отражают настоящий клиентский путь,
 а не стоимость нового подключения.
 
 Один под-генератор упирается в собственный CPU раньше, чем в PostgreSQL,
 поэтому нагрузка раздаётся несколькими подами — по одному на каждый узел,
-где нет primary. Каждый под пишет свой лог и считает свои
+где нет целевого экземпляра. Каждый под пишет свой лог и считает свои
 перцентили, а итоговые TPS и число транзакций складываются. Перцентиль
 флота — худший из генераторов: склеить выборки после завершения пода уже
 нельзя, а среднее по перцентилям занижает хвост.
@@ -22,8 +22,9 @@ pgbench пишет по строке на транзакцию в лог: `<clie
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any
 
 from lab.cluster import Kubectl, KubectlError
 
@@ -73,7 +74,9 @@ class LoadConfig:
     service_port: int = 5432
     user: str = "lab"
     database: str = "lab"
-    password: str = ""
+    secret: str = ""
+    # Ванильный PostgreSQL в стенде без TLS.
+    sslmode: str = "disable"
     # Режим synchronous_commit для клиентской сессии (issue #65). Пустая
     # строка — дефолт кластера; on/remote_apply/remote_write/local — явный
     # выбор для сравнения стоимости режимов.
@@ -165,9 +168,9 @@ def build_load_manifests(config: LoadConfig) -> list[dict[str, Any]]:
         {"name": "PGHOST", "value": config.service_host},
         {"name": "PGPORT", "value": str(config.service_port)},
         {"name": "PGUSER", "value": config.user},
-        {"name": "PGPASSWORD", "value": config.password},
+        {"name": "PGPASSWORD", "value": config.secret},
         {"name": "PGDATABASE", "value": config.database},
-        {"name": "PGSSLMODE", "value": "require"},
+        {"name": "PGSSLMODE", "value": config.sslmode},
         {"name": "PGCONNECT_TIMEOUT", "value": "3"},
         {"name": "PGOPTIONS", "value": _pg_options(config)},
         {"name": "CLIENTS", "value": str(config.clients)},
@@ -196,7 +199,7 @@ def build_load_manifests(config: LoadConfig) -> list[dict[str, Any]]:
                     "resources": {
                         # Генератор не должен делить CPU с PostgreSQL: на
                         # узле 4 vCPU лимит 2 оставляет половину узла, а на
-                        # узле с primary генератор не запускается.
+                        # узле с целевым экземпляром генератор не запускается.
                         "requests": {"cpu": "1", "memory": "512Mi"},
                         "limits": {"cpu": "2", "memory": "2Gi"},
                     },
