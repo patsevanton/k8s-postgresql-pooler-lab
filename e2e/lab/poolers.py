@@ -1,75 +1,62 @@
-"""Внешние пулеры: альтернативы встроенному pgBouncer.
+"""Внешние пулеры: YAML-манифесты вместо Helm и родного pgBouncer.
 
-Стенд отвечает на вопрос issue #72: можно ли заменить родной пулер оператора
-на сторонний. Внешний пулер ставится в тот же namespace, смотрит на сервис
-primary выбранного варианта, а встроенный пулер варианта на время прогона
-отключается. Оператор внешний пулер не сопровождает: за переподключение к
-новому primary после failover отвечает сам пулер, и именно это проверяет
-сценарий `failover`.
-
-Почему Helm-чарт, а не свои манифесты: у PgDog чарт уже собирает pgdog.toml
-и users.toml из values, отдаёт Deployment, Service, PDB и правила раскладки.
-Свои манифесты пришлось бы догонять вслед за upstream, и они разошлись бы с
-его схемой конфигурации. У Odyssey и PgDoorman чарта нет — для них в этом
-файле появится отдельная реализация на манифестах, когда дойдёт очередь
-(см. poolers/README.md).
+У ванильного PostgreSQL нет встроенного пулера, поэтому пулер здесь не
+«заменяет родной», а просто ставится отдельным Deployment между клиентом и
+экземпляром pg-N. Один прогон — один пулер: он смотрит на конкретный сервис,
+и смешивать в замере несколько реализаций нельзя.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from lab.cluster import KubectlError
+from lab.config import REPO_ROOT
 
 if TYPE_CHECKING:  # pragma: no cover - только для подсказок типов
-    from variants.base import Variant
+    from variants.vanilla import VanillaPostgres
 
 
 @dataclass(frozen=True)
 class PoolerSpec:
-    """Всё, что известно про альтернативу до её установки."""
+    """Всё, что известно про реализацию до установки."""
 
     name: str
     image: str
-    chart: str
+    manifest: str
     release: str
-    version: str
-    repo_name: str
-    repo_url: str
-    values: str
     port: int
     mode: str
-    # Селектор подов пулера: по нему считаются пики `kubectl top` и ищутся
-    # поды для отчёта. Метки чарта, а не осмысленное имя: PgDog ставит
-    # app.kubernetes.io/name=pgdog.
+    # Селектор подов пулера: по нему считаются пики `kubectl top` и поды для
+    # отчёта. Метки манифеста, а не осмысленное имя.
     pod_labels: str
+    version: str
 
 
 POOLERS: dict[str, PoolerSpec] = {
     "pgdog": PoolerSpec(
         name="pgdog",
         image="ghcr.io/pgdogdev/pgdog:v0.1.63",
-        chart="pgdogdev/pgdog",
+        manifest="poolers/pgdog/pgdog.yaml",
         release="pgdog",
-        version="v0.99",
-        repo_name="pgdogdev",
-        repo_url="https://helm.pgdog.dev",
-        values="poolers/pgdog/values.yaml",
         port=6432,
         mode="session",
         pod_labels="app.kubernetes.io/name=pgdog,app.kubernetes.io/instance=pgdog",
+        version="v0.1.63",
     ),
 }
 
 
 class ExternalPooler:
-    """Сторонний пулер, поставленный перед сервисом primary варианта."""
+    """Сторонний пулер, поставленный перед одним экземпляром pg-N."""
 
-    def __init__(self, spec: PoolerSpec, variant: "Variant"):
+    def __init__(self, spec: PoolerSpec, variant: VanillaPostgres):
         self.spec = spec
         self.variant = variant
         self.config = variant.config
+        self._rendered: str = ""
 
     # -- реквизиты -------------------------------------------------------
 
@@ -87,9 +74,7 @@ class ExternalPooler:
 
     @property
     def host(self) -> str:
-        return (
-            f"{self.spec.release}.{self.config.namespace}.svc.cluster.local"
-        )
+        return f"{self.spec.release}.{self.config.namespace}.svc.cluster.local"
 
     @property
     def port(self) -> int:
@@ -101,42 +86,47 @@ class ExternalPooler:
 
     def pods(self) -> list[str]:
         return sorted(
-            pod.name
-            for pod in self.kubectl.pods(selector=self.spec.pod_labels)
+            pod.name for pod in self.kubectl.pods(selector=self.spec.pod_labels)
         )
 
     # -- установка -------------------------------------------------------
 
-    def install(self) -> None:
-        """Ставит пулер и направляет его на сервис primary варианта.
+    def render(self) -> str:
+        """Подставляет upstream, число реплик и пароль пользователя.
 
-        Пароль клиентского пользователя передаётся `--set-string`, а не
-        файлом: values в репозитории тогда не содержат секретов, а пароль
-        остаётся тем же, что у пользователя в кластере — иначе авторизация
-        через пулер не пройдёт.
+        Пароль кодируется как TOML-строка через JSON: экранирование кавычек
+        и обратных косых черт у TOML и JSON совпадает, а руками собирать
+        строку из пароля с спецсимволами нельзя.
         """
 
-        self.variant.helm_repo_add(self.spec.repo_name, self.spec.repo_url)
-        secret = self.variant.password()
-        sets = [
-            f"databases[0].host={self.variant.service_host}",
-            f"databases[0].name={self.variant.database}",
-            f"databases[0].port=5432",
-            f"users[0].name={self.variant.user}",
-            f"users[0].database={self.variant.database}",
-            f"replicas={self.config.pooler_replicas}",
-        ]
-        self.variant.helm_upgrade(
-            self.spec.release,
-            self.spec.chart,
-            version=self.spec.version,
-            values=(self.spec.values,),
-            sets=sets,
-            set_strings=["users[0].password=" + secret],
+        text = (REPO_ROOT / self.spec.manifest).read_text(encoding="utf-8")
+        # Простой replace, а не string.Template: в комментариях манифеста есть
+        # "$(kubectl ...)", и Template счёл бы это битой подстановкой.
+        replacements = {
+            "${PG_NAMESPACE}": self.config.namespace,
+            "${PGDOG_IMAGE}": self.spec.image,
+            "${PGDOG_REPLICAS}": str(self.config.pooler_replicas),
+            "${PG_UPSTREAM_HOST}": self.variant.service_host,
+            "${PGDOG_USER_CREDENTIAL}": json.dumps(self.variant.credential()),
+        }
+        for placeholder, value in replacements.items():
+            text = text.replace(placeholder, value)
+        return text
+
+    def install(self) -> None:
+        self._rendered = self.render()
+        self.kubectl.run(
+            ["apply", "-f", "-"], input_text=self._rendered, timeout=300
         )
 
     def uninstall(self) -> None:
-        self.variant.helm_uninstall(self.spec.release)
+        text = self._rendered or self.render()
+        self.kubectl.run(
+            ["delete", "-f", "-", "--ignore-not-found", "--timeout=300s"],
+            input_text=text,
+            check=False,
+            timeout=330,
+        )
 
     def wait_ready(self, timeout: float | None = None) -> None:
         timeout = timeout or self.config.ready_timeout
@@ -163,13 +153,13 @@ class ExternalPooler:
         zones: dict[str, str] = {}
         for pod in self.pods():
             try:
-                zones[pod] = self.kubectl.pod_zone(self.kubectl.pod(pod))
+                zones[pod] = self.kubectl.pod_zone(pod)
             except (KubectlError, TimeoutError):
                 zones[pod] = ""
         return {
             "name": self.name,
-            "chart": f"{self.spec.chart} {self.spec.version}",
-            "image": self.spec.image,
+            "manifest": self.spec.manifest,
+            "image": f"{self.spec.image} ({self.spec.version})",
             "mode": self.mode,
             "port": self.port,
             "host": self.host,
@@ -180,7 +170,7 @@ class ExternalPooler:
         }
 
 
-def build_pooler(name: str, variant: "Variant") -> ExternalPooler:
+def build_pooler(name: str, variant: VanillaPostgres) -> ExternalPooler:
     try:
         spec = POOLERS[name]
     except KeyError:
