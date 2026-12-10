@@ -8,20 +8,24 @@
 Стенд должен быть поднят заранее (`terraform apply` и `kubectl` с доступом к
 кластеру). Namespace фиксирован — `postgresql-lab`; `install` создаёт его сам.
 Если секрета `pg-lab` нет, `install` тоже создаст его с новым паролем.
-Флаг `--pooler <имя>` ставит внешний пулер из `poolers/`; список реализаций —
-`--help` и [`../poolers/README.md`](../poolers/README.md).
+Флаг `--pooler <имя>` ставит внешний пулер из `poolers/`. Доступны `pgdog`,
+`odyssey`, `pgdoorman` и `pgcat`; список всегда совпадает с `--help` и таблицей
+в [`../poolers/README.md`](../poolers/README.md).
 
 ## Запуск
 
 ```bash
 cd e2e
 python3 run.py install                       # три экземпляра PostgreSQL
-python3 run.py install --pooler pgdog        # PostgreSQL и PgDog
-python3 run.py pooler  --pooler pgdog        # только пулер и проверка пути
-python3 run.py collect --pooler pgdog        # версия, запись, PDB
-python3 run.py load    --pooler pgdog        # TPS и перцентили
-python3 run.py all     --pooler pgdog        # install + collect
+python3 run.py install --pooler odyssey      # PostgreSQL и Odyssey
+python3 run.py pooler  --pooler odyssey      # только пулер и проверка пути
+python3 run.py collect --pooler odyssey      # версия, запись, PDB
+python3 run.py load    --pooler odyssey      # TPS и перцентили
+python3 run.py all     --pooler odyssey      # install + collect
 ```
+
+Для каждой реализации команды одинаковые — меняется только `<имя>`:
+`pgdog`, `odyssey`, `pgdoorman`, `pgcat`.
 
 `install` идемпотентен: секрет создаётся один раз и переиспользуется, манифесты
 применяются повторно. `uninstall` в CLI нет — удаление описано в корневом
@@ -30,8 +34,9 @@ README.
 `--pooler` ставится на один экземпляр за прогон: пулер смотрит на сервис
 `pg-N`, и смешивать в замере несколько upstream нельзя. `pooler` ставит пулер
 и сразу проверяет путь; `collect` и `load` только используют уже
-поставленный, поэтому после `install --pooler pgdog` их можно запускать
-отдельно.
+поставленный, поэтому после `install --pooler odyssey` их можно запускать
+отдельно. Перед сменой реализации старый пулер удаляется: в namespace не
+должно остаться двух Deployment, которые оба смотрят на `pg-0`.
 
 ## Переменные окружения
 
@@ -39,7 +44,7 @@ README.
 |---|---|---|
 | `E2E_VARIANTS` | `vanilla` | список вариантов через запятую |
 | `E2E_TARGET` | `pg-0` | экземпляр, к которому подключён пулер |
-| `E2E_POOLER` | пусто | внешний пулер (`pgdog`) |
+| `E2E_POOLER` | пусто | внешний пулер: `pgdog`, `odyssey`, `pgdoorman`, `pgcat` |
 | `E2E_POOLER_REPLICAS` | `3` | реплик внешнего пулера |
 | `E2E_LOAD_CLIENTS` | `48` | клиентов pgbench на один генератор |
 | `E2E_LOAD_JOBS` | `12` | потоков pgbench на один генератор |
@@ -66,13 +71,13 @@ sustained-нагрузку в течение прогона. Если PVC уже
   `pg-N`. Если пулер поставлен, отдельно проверяется `SELECT 1` через него.
 - `pdb` — PDB в namespace: имя, `disruptionsAllowed`, `expectedPods` и
   `currentHealthy`.
-- `pooler` — ставит внешний пулер (`--pooler pgdog`) и ждёт готовности
-  Deployment. Затем через пулер выполняются `SHOW server_version`, `CREATE
-  TABLE`, `INSERT` и `SELECT count(*)`: один путь проверяет аутентификацию
-  пользователем `lab` и маршрутизацию на выбранный экземпляр. Отдельно
-  удаляется один под пулера без grace-периода: клиент должен записать через
-  другую реплику, не дожидаясь человека, а Deployment — снова стать готовым.
-  Метрики: `install_s`, `pods`, `server_version`, `rows`,
+- `pooler` — ставит внешний пулер (`--pooler pgdog`, `odyssey`, `pgdoorman` или
+  `pgcat`) и ждёт готовности Deployment. Затем через пулер выполняются `SHOW
+  server_version`, `CREATE TABLE`, `INSERT` и `SELECT count(*)`: один путь
+  проверяет аутентификацию пользователем `lab` и маршрутизацию на выбранный
+  экземпляр. Отдельно удаляется один под пулера без grace-периода: клиент
+  должен записать через другую реплику, не дожидаясь человека, а Deployment —
+  снова стать готовым. Метрики: `install_s`, `pods`, `server_version`, `rows`,
   `t_write_after_kill_s`; инварианты: `ready`, `pods_expected`, `auth`,
   `write`, `write_after_kill`, `pooler_ready_after_kill`.
 - `load` — pgbench через сервис экземпляра: суммарный TPS флота генераторов,
@@ -105,7 +110,7 @@ lab/poolers.py      внешние пулеры: спецификация, ре�
 lab/report.py       JSON и markdown отчёта
 variants/vanilla.py три экземпляра PostgreSQL, SQL, готовность и описание
 manifests/postgres/ StatefulSet и сервисы (в корне репозитория)
-poolers/pgdog/      манифест PgDog с подстановками (в корне репозитория)
+poolers/<имя>/      манифесты пулеров с подстановками (в корне репозитория)
 ```
 
 Вариант знает про свои поды, сервис, контейнер и секрет с паролем. Сценарии
@@ -116,5 +121,10 @@ poolers/pgdog/      манифест PgDog с подстановками (в к�
 
 Манифест пулера рендерится простым `str.replace`, а не `string.Template`: в
 комментариях есть `$(kubectl ...)`, и `Template` счёл бы это битой
-подстановкой. Пароль подставляется как JSON-строка (`json.dumps`), потому что
-экранирование JSON и TOML для кавычек и обратных косых черт совпадает.
+подстановкой. Имена подстановок у каждой реализации свои и перечислены в
+`PoolerSpec.placeholders`; рендер падает, если в манифесте остался
+неподставленный `${...}`. Пароль подставляется по-разному: PgDog и PgCat
+получают JSON-строку (`json.dumps`, экранирование совпадает с TOML), Odyssey
+— строку в двойных кавычках (его лексер не умеет вернуть `"` в значение),
+PgDoorman — SCRAM-SHA-256-верификатор, потому что открытый пароль он для
+клиента не принимает.
