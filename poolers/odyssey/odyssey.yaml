@@ -1,0 +1,184 @@
+# Odyssey как внешний пулер перед ванильным PostgreSQL.
+#
+# Это шаблон: перед применением подставьте значения. e2e делает это сам
+# (`python3 run.py pooler --pooler odyssey`), вручную — через envsubst:
+#
+#   export PG_NAMESPACE=postgresql-lab
+#   export ODYSSEY_IMAGE=ghcr.io/yandex/odyssey:1.5.5
+#   export ODYSSEY_REPLICAS=3
+#   export PG_UPSTREAM_HOST=pg-0.postgresql-lab.svc.cluster.local
+#   export ODYSSEY_USER_PASSWORD="\"$(kubectl get secret pg-lab \
+#     -n postgresql-lab -o jsonpath='{.data.password}' | base64 -d)\""
+#   envsubst < poolers/odyssey/odyssey.yaml | kubectl apply -f -
+#
+# ODYSSEY_USER_PASSWORD — пароль в двойных кавычках. Лексер Odyssey не умеет
+# возвращать двойную кавычку в значение, поэтому пароль с `"` или переводом
+# строки не подходит; стенд генерирует URL-safe пароль. Обратные косые черты
+# Odyssey сохраняет как есть, JSON-кодирование здесь не используется.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: odyssey-config
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: odyssey
+    app.kubernetes.io/instance: odyssey
+data:
+  odyssey.conf: |
+    daemonize no
+    unix_socket_dir "/tmp"
+    unix_socket_mode "0644"
+    locks_dir "/tmp/odyssey"
+    log_format "%p %t %l [%i %s] (%c) %m"
+    log_to_stdout yes
+    log_session yes
+    log_query no
+    log_config yes
+    log_stats yes
+    workers 2
+    resolvers 1
+    readahead 8192
+    cache_coroutine 1024
+    coroutine_stack_size 8
+    client_max 20000
+
+    listen {
+        host "0.0.0.0"
+        port 6432
+    }
+
+    storage "postgres_server" {
+        type "remote"
+        host "${PG_UPSTREAM_HOST}"
+        port 5432
+        tls "disable"
+    }
+
+    database default {
+        user default {
+            # В ванильном PostgreSQL нет auth_query-функции, поэтому пулер
+            # проверяет пароль сам: clear_text + пароль из секрета pg-lab.
+            authentication "clear_text"
+            password ${ODYSSEY_USER_PASSWORD}
+            storage "postgres_server"
+            storage_user "lab"
+            storage_db "lab"
+            storage_password ${ODYSSEY_USER_PASSWORD}
+            # Постоянные соединения: одно серверное на клиента до отключения.
+            pool "session"
+            pool_size 90
+            pool_timeout 10000
+            pool_ttl 0
+            pool_discard no
+            client_fwd_error yes
+            reserve_session_server_connection yes
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: odyssey
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: odyssey
+    app.kubernetes.io/instance: odyssey
+spec:
+  replicas: ${ODYSSEY_REPLICAS}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: odyssey
+      app.kubernetes.io/instance: odyssey
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: odyssey
+        app.kubernetes.io/instance: odyssey
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: odyssey
+          image: ${ODYSSEY_IMAGE}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 6432
+          startupProbe:
+            tcpSocket:
+              port: postgres
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: postgres
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: postgres
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/odyssey
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: odyssey-config
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          # Считаются только поды текущего ReplicaSet: без этого при
+          # раскатке в расчёт попадают ещё не удалённые старые поды, и после
+          # их удаления три реплики остаются в двух зонах (2 + 1 + 0).
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: odyssey
+              app.kubernetes.io/instance: odyssey
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: odyssey
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: odyssey
+    app.kubernetes.io/instance: odyssey
+spec:
+  selector:
+    app.kubernetes.io/name: odyssey
+    app.kubernetes.io/instance: odyssey
+  ports:
+    - name: postgres
+      port: 6432
+      targetPort: postgres
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: odyssey
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: odyssey
+    app.kubernetes.io/instance: odyssey
+spec:
+  # maxUnavailable: 1 держит живыми минимум два пода при трёх репликах и не
+  # ослабляется при росте числа реплик, в отличие от minAvailable: 1.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: odyssey
+      app.kubernetes.io/instance: odyssey

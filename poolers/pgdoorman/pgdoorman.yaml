@@ -1,0 +1,202 @@
+# PgDoorman как внешний пулер перед ванильным PostgreSQL.
+#
+# Это шаблон: перед применением подставьте значения. e2e делает это сам
+# (`python3 run.py pooler --pooler pgdoorman`), вручную — через envsubst:
+#
+#   export PG_NAMESPACE=postgresql-lab
+#   export PGDOORMAN_IMAGE=ghcr.io/ozontech/pg_doorman:v3.12.0
+#   export PGDOORMAN_REPLICAS=3
+#   export PG_UPSTREAM_HOST=pg-0.postgresql-lab.svc.cluster.local
+#   export PGDOORMAN_USER_PASSWORD="$(kubectl get secret pg-lab \
+#     -n postgresql-lab -o jsonpath='{.data.password}' | base64 -d | jq -Rs .)"
+#   export PGDOORMAN_PASSWORD_SCRAM="$(...)"   # см. poolers.py
+#   envsubst < poolers/pgdoorman/pgdoorman.yaml | kubectl apply -f -
+#
+# В конфиге PgDoorman клиентский пароль хранится не открытым текстом, а
+# SCRAM-SHA-256-верификатором; e2e считает его из секрета pg-lab. Серверный
+# пароль передаётся отдельно: пулер сам ходит в PostgreSQL по SCRAM.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgdoorman-config
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdoorman
+    app.kubernetes.io/instance: pgdoorman
+data:
+  pg_doorman.yaml: |
+    general:
+      host: "0.0.0.0"
+      port: 6432
+      worker_threads: 2
+      max_connections: 1024
+      connect_timeout: "5s"
+      query_wait_timeout: "10s"
+      # В ванильном PostgreSQL нет auth_query-функции: пользователь lab
+      # описан статически, пароль проверяется по SCRAM-верификатору.
+      pg_hba: |
+        host all all 0.0.0.0/0 scram-sha-256
+        host all all ::/0 scram-sha-256
+      admin_username: "admin"
+      admin_password: ${PGDOORMAN_USER_PASSWORD}
+
+    pools:
+      lab:
+        server_host: "${PG_UPSTREAM_HOST}"
+        server_port: 5432
+        server_database: "lab"
+        # Постоянные соединения: одно серверное на клиента до отключения.
+        pool_mode: "session"
+        users:
+          - username: "lab"
+            password: "${PGDOORMAN_PASSWORD_SCRAM}"
+            pool_size: 90
+            # Пулер сам представляется PostgreSQL пользователем lab:
+            # passthrough здесь не нужен, потому что клиентский пароль
+            # хранится только верификатором.
+            server_username: "lab"
+            server_password: ${PGDOORMAN_USER_PASSWORD}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgdoorman
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdoorman
+    app.kubernetes.io/instance: pgdoorman
+spec:
+  replicas: ${PGDOORMAN_REPLICAS}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgdoorman
+      app.kubernetes.io/instance: pgdoorman
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgdoorman
+        app.kubernetes.io/instance: pgdoorman
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: pgdoorman
+          image: ${PGDOORMAN_IMAGE}
+          imagePullPolicy: IfNotPresent
+          # У образа CMD — сам бинарь, а ENTRYPOINT нет. Без command
+          # Kubernetes заменил бы CMD на путь к конфигу и попытался
+          # выполнить YAML как программу.
+          command:
+            - pg_doorman
+          # Формат конфига определяется расширением, поэтому файл передаётся
+          # аргументом: по умолчанию pg_doorman ищет pg_doorman.toml.
+          args:
+            - /etc/pg_doorman/pg_doorman.yaml
+          ports:
+            - name: postgres
+              containerPort: 6432
+          startupProbe:
+            exec:
+              command:
+                - pg_isready
+                - -h
+                - 127.0.0.1
+                - -p
+                - "6432"
+                - -U
+                - lab
+                - -d
+                - lab
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -h
+                - 127.0.0.1
+                - -p
+                - "6432"
+                - -U
+                - lab
+                - -d
+                - lab
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -h
+                - 127.0.0.1
+                - -p
+                - "6432"
+                - -U
+                - lab
+                - -d
+                - lab
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pg_doorman
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: pgdoorman-config
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          # Считаются только поды текущего ReplicaSet: без этого при
+          # раскатке в расчёт попадают ещё не удалённые старые поды, и после
+          # их удаления три реплики остаются в двух зонах (2 + 1 + 0).
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgdoorman
+              app.kubernetes.io/instance: pgdoorman
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgdoorman
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdoorman
+    app.kubernetes.io/instance: pgdoorman
+spec:
+  selector:
+    app.kubernetes.io/name: pgdoorman
+    app.kubernetes.io/instance: pgdoorman
+  ports:
+    - name: postgres
+      port: 6432
+      targetPort: postgres
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pgdoorman
+  namespace: ${PG_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: pgdoorman
+    app.kubernetes.io/instance: pgdoorman
+spec:
+  # maxUnavailable: 1 держит живыми минимум два пода при трёх репликах и не
+  # ослабляется при росте числа реплик, в отличие от minAvailable: 1.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgdoorman
+      app.kubernetes.io/instance: pgdoorman

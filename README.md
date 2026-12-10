@@ -7,9 +7,9 @@ upstream. Вместо управляемого кластера с операт
 
 Четыре оператора — CloudNativePG, Zalando, Percona и StackGres — из стенда
 убраны намеренно. У каждого из них пулер встроенный и всегда pgBouncer:
-сравнить на них PgDog, Odyssey или PgDoorman нельзя, потому что оператор не
-пустит чужой пулер на место родного и не будет его сопровождать. Без
-оператора единственная переменная в замере — сам пулер.
+сравнить на них PgDog, Odyssey, PgDoorman или PgCat нельзя, потому что
+оператор не пустит чужой пулер на место родного и не будет его сопровождать.
+Без оператора единственная переменная в замере — сам пулер.
 
 ## Что разворачивается
 
@@ -25,6 +25,12 @@ upstream. Вместо управляемого кластера с операт
 | Service `pg-1`, `pg-2` | остальные экземпляры | `pg-N...:5432` |
 | Service `pg-headless` | штатный headless-сервис StatefulSet | DNS подов |
 | Deployment `pgdog` | внешний пулер, три реплики | `pgdog.postgresql-lab.svc.cluster.local:6432` |
+| Deployment `odyssey` | внешний пулер, три реплики | `odyssey.postgresql-lab.svc.cluster.local:6432` |
+| Deployment `pgdoorman` | внешний пулер, три реплики | `pgdoorman.postgresql-lab.svc.cluster.local:6432` |
+| Deployment `pgcat` | внешний пулер, три реплики | `pgcat.postgresql-lab.svc.cluster.local:6432` |
+
+В namespace стоит только один из пулеров: реализации не смешиваются, иначе
+замер перестаёт быть сравнением на одинаковых условиях.
 
 Репликации, Patroni и автоfailover здесь нет: каждый экземпляр — отдельная
 база со своими данными. Стенд отвечает на вопрос «как ведёт себя пулер», а не
@@ -116,12 +122,26 @@ kubectl exec -n postgresql-lab pg-0 -- \
   psql -U lab -d lab -c 'select version(), inet_server_addr()'
 ```
 
-## Внешний пулер PgDog
+## Внешние пулеры
 
-Пулер ставится тем же способом — YAML-манифестом
-[`poolers/pgdog/pgdog.yaml`](poolers/pgdog/pgdog.yaml). В файле есть
+Пулер ставится YAML-манифестом из `poolers/<имя>/`. В каждом файле есть
 подстановки, потому что upstream, число реплик и пароль зависят от прогона.
-e2e рендерит их сам; вручную это делается так:
+e2e рендерит их сам; вручную это делается через `envsubst`.
+
+| Реализация | Образ | Манифест | Команда e2e |
+|---|---|---|---|
+| PgDog | `ghcr.io/pgdogdev/pgdog:v0.1.67` | [`poolers/pgdog/pgdog.yaml`](poolers/pgdog/pgdog.yaml) | `--pooler pgdog` |
+| Odyssey | `ghcr.io/yandex/odyssey:1.5.5` | [`poolers/odyssey/odyssey.yaml`](poolers/odyssey/odyssey.yaml) | `--pooler odyssey` |
+| PgDoorman | `ghcr.io/ozontech/pg_doorman:v3.12.0` | [`poolers/pgdoorman/pgdoorman.yaml`](poolers/pgdoorman/pgdoorman.yaml) | `--pooler pgdoorman` |
+| PgCat | `ghcr.io/postgresml/pgcat:v1.2.0` | [`poolers/pgcat/pgcat.yaml`](poolers/pgcat/pgcat.yaml) | `--pooler pgcat` |
+
+Общие параметры одинаковы у всех: три реплики, порт `6432`, режим `session`,
+пул 90 серверных соединений на реплику, PDB `maxUnavailable: 1` и spread по
+зонам с `matchLabelKeys: [pod-template-hash]`. Последнее важно при раскатке:
+без ключа в расчёт попадают ещё не удалённые поды старого ReplicaSet, и после
+их удаления три реплики остаются в двух зонах (2 + 1 + 0).
+
+Ручная установка на примере PgDog:
 
 ```bash
 export PG_NAMESPACE=postgresql-lab
@@ -134,27 +154,34 @@ envsubst < poolers/pgdog/pgdog.yaml | kubectl apply -f -
 kubectl rollout status deployment/pgdog -n postgresql-lab --timeout=300s
 ```
 
-`jq -Rs .` превращает пароль в JSON-строку. Экранирование JSON и TOML для
-кавычек и обратных косых черт совпадает, поэтому пароль с спецсимволами не
-ломает `users.toml`.
+У остальных реализаций имена переменных свои (`ODYSSEY_IMAGE`,
+`PGDOORMAN_REPLICAS`, `PGCAT_IMAGE` и т.д.) — полный список в шапке каждого
+манифеста и в `PoolerSpec.placeholders`. Пароль подставляется по-разному:
 
-Что задано в манифесте и почему:
+- **PgDog и PgCat** — JSON-строкой (`jq -Rs .`). Экранирование JSON и TOML для
+  кавычек и обратных косых черт совпадает, поэтому пароль с спецсимволами не
+  ломает конфиг.
+- **Odyssey** — строкой в двойных кавычках. Лексер Odyssey возвращает `\"`
+  как кавычку, но не умеет вернуть двойную кавычку в значение, поэтому пароль
+  с `"` или переводом строки не подходит. Стенд генерирует URL-safe пароль, и
+  ограничение не мешает.
+- **PgDoorman** — SCRAM-SHA-256-верификатором: открытый пароль для клиента он
+  не принимает. Верификатор считает e2e из секрета `pg-lab`; при ручной
+  установке его нужно посчитать заранее (`e2e/lab/poolers.py`).
 
-- `replicas: 3` и `pool_size = 90` — столько же серверных соединений, сколько
-  у трёх реплик пулера в остальных стендах;
-- `pooler_mode = "session"` — профиль держит постоянные соединения;
-- порт `6432`, а не `5432`: у PgDog свой порт, клиент и e2e берут его из
-  спецификации пулера;
-- `healthcheck_port = 8080` — HTTP-эндпоинт для readiness и liveness; без него
-  под готов сразу после старта процесса, хотя пул к PostgreSQL ещё не поднят;
+Что задано в манифестах и почему:
+
+- `replicas: 3` и `pool_size = 90` — 3 × 90 = 270 серверных соединений на 240
+  клиентов pgbench;
+- `mode = "session"` — профиль держит постоянные соединения;
+- порт `6432`, а не `5432`: клиент и e2e берут его из спецификации пулера;
+- readiness/liveness — либо HTTP-эндпоинт (PgDog), либо `pg_isready`/TCP;
 - PDB `maxUnavailable: 1`, чтобы при трёх репликах всегда оставались две;
-- spread по зонам с `matchLabelKeys: [pod-template-hash]`: без него при
-  раскатке в расчёт попадают ещё не удалённые поды старого ReplicaSet, и
-  после их удаления три реплики остаются в двух зонах (2 + 1 + 0);
-- `PG_UPSTREAM_HOST` — сервис конкретного экземпляра, а не общий
+- spread по зонам с `matchLabelKeys: [pod-template-hash]`;
+- `${PG_UPSTREAM_HOST}` — сервис конкретного экземпляра, а не общий
   балансировщик: иначе замер смешивал бы три разные базы.
 
-Клиент ходит на `pgdog:6432`; прямой путь — на `pg-N:5432`. TLS в стенде не
+Клиент ходит на `<пулер>:6432`; прямой путь — на `pg-N:5432`. TLS в стенде не
 настроен, клиенты используют `sslmode=disable`.
 
 ## E2E-прогон
@@ -165,20 +192,21 @@ kubectl rollout status deployment/pgdog -n postgresql-lab --timeout=300s
 ```bash
 cd e2e
 python3 run.py install                       # три экземпляра PostgreSQL
-python3 run.py install --pooler pgdog        # PostgreSQL и PgDog
-python3 run.py pooler  --pooler pgdog        # только пулер и проверка пути
-python3 run.py collect --pooler pgdog        # версия, запись, PDB
-python3 run.py load    --pooler pgdog        # TPS и перцентили
-python3 run.py all     --pooler pgdog        # install + collect
+python3 run.py install --pooler odyssey      # PostgreSQL и Odyssey
+python3 run.py pooler  --pooler odyssey      # только пулер и проверка пути
+python3 run.py collect --pooler odyssey      # версия, запись, PDB
+python3 run.py load    --pooler odyssey      # TPS и перцентили
+python3 run.py all     --pooler odyssey      # install + collect
 ```
 
-`--pooler` ставится на один экземпляр за прогон: пулер смотрит на сервис
-`pg-N`, и смешивать в замере несколько upstream нельзя. `install` и `pooler`
-ставят пулер; `collect` и `load` только используют уже поставленный.
+Вместо `odyssey` подставляется `pgdog`, `pgdoorman` или `pgcat`: команды не
+меняются. `--pooler` ставится на один экземпляр за прогон: пулер смотрит на
+сервис `pg-N`, и смешивать в замере несколько upstream нельзя. `install` и
+`pooler` ставят пулер; `collect` и `load` только используют уже поставленный.
 
 Путь нагрузки `service` идёт напрямую в `pg-N:5432`, путь `pooler` — через
-PgDog. Базовое сравнение: `load` без `--pooler` даёт прямой путь, `load
---pooler pgdog` — путь через пулер. Сценарий `pooler` не меряет
+пулер. Базовое сравнение: `load` без `--pooler` даёт прямой путь, `load
+--pooler <имя>` — путь через выбранную реализацию. Сценарий `pooler` не меряет
 производительность, а проверяет работоспособность: аутентификацию
 пользователем `lab`, `SHOW server_version`, запись и переподключение после
 удаления одного пода пулера.
@@ -195,22 +223,47 @@ failed-транзакции, `target_host` и `target_port`, `pooler_kind`, пи
 
 ## Результаты прогона
 
-Первый живой прогон на шести узлах (4 vCPU, 32 ГБ) в зонах `ru-central1-a`,
-`-d`, `-e`: три PostgreSQL, три реплики PgDog, пять генераторов по 48
-клиентов (240 соединений), 600 секунд, INSERT строки 4096 байт.
+Живой прогон 10.12.2026 на шести узлах (4 vCPU, 32 ГБ) в зонах
+`ru-central1-a`, `-d`, `-e`. Условия одинаковые для всех четырёх реализаций:
+три PostgreSQL, три реплики пулера, `session`, один upstream `pg-0`, пять
+генераторов по 48 клиентов (240 соединений), 600 секунд, INSERT строки
+4096 байт. Каждая реализация ставилась отдельно — `install --pooler`,
+`pooler --pooler`, `load --pooler`; перед следующей предыдущая удалялась,
+так что в namespace всегда был ровно один пулер.
 
 | Путь | TPS | p50, мс | p95, мс | p99, мс | Failed |
 |---|---|---|---|---|---|
-| Сервис `pg-0:5432` | 14 920 | 14.4 | 32.1 | 53.4 | 0 |
-| PgDog `pgdog:6432` | 14 798 | 15.4 | 27.0 | 39.4 | 0 |
+| Сервис `pg-0:5432` (прогон с Odyssey) | 13 841 | 15.7 | 32.5 | 53.8 | 0 |
+| Odyssey `odyssey:6432` | 13 597 | 16.6 | 28.9 | 41.1 | 0 |
+| Сервис `pg-0:5432` (прогон с PgDoorman) | 14 194 | 15.8 | 32.8 | 50.5 | 0 |
+| PgDoorman `pgdoorman:6432` | 13 839 | 16.5 | 29.3 | 40.7 | 0 |
+| Сервис `pg-0:5432` (прогон с PgCat) | 13 600 | 16.4 | 35.6 | 55.7 | 0 |
+| PgCat `pgcat:6432` | 13 807 | 17.0 | 28.7 | 38.6 | 0 |
+| Сервис `pg-0:5432` (прогон с PgDog) | 13 810 | 16.2 | 34.0 | 53.2 | 0 |
+| PgDog `pgdog:6432` | 13 807 | 16.6 | 29.1 | 39.5 | 0 |
 
-Разница по TPS — 0.8 %, меньше разброса между генераторами: оба пути
-упираются в CPU самого `pg-0`. Пик пода — 2.9 ядра при лимите 3, то есть
-96–99 %; генераторы при этом занимали около 180 m из 2000 m, так что клиент
-не был ограничением. PgDog держал 509 m из 1000 m на самой горячей реплике.
+Подробный отчёт с условиями и проверками — [`report.md`](report.md).
 
-Числа — один прогон без повторов. Удаление пода пулера: первая успешная
-запись через 2.7–2.9 с, Deployment возвращается в готовность сам.
+Разница «пулер / прямой путь» — от −2.5 % до +1.5 %, то есть в пределах
+разброса между прогонами. Все четыре реализации упираются в CPU самого
+`pg-0`: пик 2.8–3.0 ядра при лимите 3, это 94–99 %. Сами пулеры занимали
+0.25–0.37 ядра из 1000 m на самой горячей реплике, генераторы — около
+0.13 ядра из 2000 m, так что клиент ограничением не был. Ни один пулер не
+добавил пропускной способности: в `session` он не мультиплексирует
+соединения, а только пересылает их.
+
+Хвост задержки у пулеров ниже: p99 38.6–41.1 мс против 50.5–55.7 мс на
+прямом пути. Соединения клиентов распределены по трём подам пулера, и
+обработка входящих подключений не ложится на один `pg-0`; отдельно этот
+эффект не измерялся. У Odyssey p99.9 выделяется — 235 мс против 70–92 мс у
+остальных, при том же p99. Это единичные всплески в одном прогоне, а не
+устойчивое поведение.
+
+Числа — один прогон без повторов; разброс между запусками на этом стенде
+доходит до 7 %, поэтому сравнивать реализации стоит по строкам одного
+прогона, а не по абсолютным значениям разных дней. Удаление пода пулера:
+первая успешная запись через 2.8 с у всех четырёх, Deployment возвращается
+в готовность сам.
 
 ## Ограничения
 
@@ -238,7 +291,7 @@ failed-транзакции, `target_host` и `target_port`, `pooler_kind`, пи
 
 Версии провайдеров Terraform закреплены в
 [`terraform/versions.tf`](terraform/versions.tf), Helm-чартов — в
-[`terraform/observability.tf`](terraform/observability.tf), образ PgDog — в
+[`terraform/observability.tf`](terraform/observability.tf), образы пулеров — в
 [`e2e/lab/poolers.py`](e2e/lab/poolers.py).
 
 Отдельного внимания требуют CRD оператора VictoriaMetrics: Helm применяет
@@ -287,8 +340,10 @@ kubectl apply --server-side -f \
 
 ```bash
 # Пулер и PostgreSQL: PVC StatefulSet не удаляет
-kubectl delete deployment,service,poddisruptionbudget,configmap \
-  -l app.kubernetes.io/name=pgdog -n postgresql-lab
+for name in pgdog odyssey pgdoorman pgcat; do
+  kubectl delete deployment,service,poddisruptionbudget,configmap \
+    -l "app.kubernetes.io/name=$name" -n postgresql-lab --ignore-not-found
+done
 kubectl delete -f manifests/postgres/postgres.yaml
 kubectl delete pvc data-pg-0 data-pg-1 data-pg-2 -n postgresql-lab
 
@@ -311,8 +366,10 @@ yc vpc security-group delete --id "$(yc vpc security-group list --format json \
 
 ## Issue
 
+- [k8s-postgresql-pooler-lab#5](https://github.com/patsevanton/k8s-postgresql-pooler-lab/issues/5) —
+  добавить в стенд все пулеры из таблицы кандидатов.
 - [k8s-postgresql-lab#72](https://github.com/patsevanton/k8s-postgresql-lab/issues/72) —
   исходная матрица альтернатив pgBouncer. Этот репозиторий проверяет ту же
   идею на нейтральном upstream: матрица в
-  [`poolers/README.md`](poolers/README.md), установка PgDog в
-  [`poolers/pgdog/pgdog.yaml`](poolers/pgdog/pgdog.yaml).
+  [`poolers/README.md`](poolers/README.md), манифесты — в
+  [`poolers/`](poolers/).

@@ -8,12 +8,21 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from lab.cluster import KubectlError
 from lab.config import REPO_ROOT
+
+# Плейсхолдеры в манифестах: ${PG_NAMESPACE} и ${PG_UPSTREAM_HOST} общие,
+# остальные у каждой реализации свои. Проверяются на этапе рендера, чтобы
+# опечатка в имени переменной не превращалась в тихо применённый манифест.
+_PLACEHOLDER = re.compile(r"\$\{[A-Z0-9_]+\}")
 
 if TYPE_CHECKING:  # pragma: no cover - только для подсказок типов
     from variants.vanilla import VanillaPostgres
@@ -33,6 +42,10 @@ class PoolerSpec:
     # отчёта. Метки манифеста, а не осмысленное имя.
     pod_labels: str
     version: str
+    # Имена подстановок в манифесте: семантическое значение -> плейсхолдер.
+    # Свои имена у каждой реализации, чтобы манифест читался без словаря
+    # соответствий: ${PGDOG_REPLICAS} сразу говорит, чей это манифест.
+    placeholders: dict[str, str]
 
 
 POOLERS: dict[str, PoolerSpec] = {
@@ -45,8 +58,98 @@ POOLERS: dict[str, PoolerSpec] = {
         mode="session",
         pod_labels="app.kubernetes.io/name=pgdog,app.kubernetes.io/instance=pgdog",
         version="v0.1.67",
+        placeholders={
+            "namespace": "${PG_NAMESPACE}",
+            "image": "${PGDOG_IMAGE}",
+            "replicas": "${PGDOG_REPLICAS}",
+            "upstream": "${PG_UPSTREAM_HOST}",
+            "password_json": "${PGDOG_USER_CREDENTIAL}",
+        },
+    ),
+    "odyssey": PoolerSpec(
+        name="odyssey",
+        image="ghcr.io/yandex/odyssey:1.5.5",
+        manifest="poolers/odyssey/odyssey.yaml",
+        release="odyssey",
+        port=6432,
+        mode="session",
+        pod_labels=(
+            "app.kubernetes.io/name=odyssey,"
+            "app.kubernetes.io/instance=odyssey"
+        ),
+        version="1.5.5",
+        placeholders={
+            "namespace": "${PG_NAMESPACE}",
+            "image": "${ODYSSEY_IMAGE}",
+            "replicas": "${ODYSSEY_REPLICAS}",
+            "upstream": "${PG_UPSTREAM_HOST}",
+            "password_quoted": "${ODYSSEY_USER_PASSWORD}",
+        },
+    ),
+    "pgdoorman": PoolerSpec(
+        name="pgdoorman",
+        image="ghcr.io/ozontech/pg_doorman:v3.12.0",
+        manifest="poolers/pgdoorman/pgdoorman.yaml",
+        release="pgdoorman",
+        port=6432,
+        mode="session",
+        pod_labels=(
+            "app.kubernetes.io/name=pgdoorman,"
+            "app.kubernetes.io/instance=pgdoorman"
+        ),
+        version="v3.12.0",
+        placeholders={
+            "namespace": "${PG_NAMESPACE}",
+            "image": "${PGDOORMAN_IMAGE}",
+            "replicas": "${PGDOORMAN_REPLICAS}",
+            "upstream": "${PG_UPSTREAM_HOST}",
+            "password_json": "${PGDOORMAN_USER_PASSWORD}",
+            "password_scram": "${PGDOORMAN_PASSWORD_SCRAM}",
+        },
+    ),
+    "pgcat": PoolerSpec(
+        name="pgcat",
+        image="ghcr.io/postgresml/pgcat:v1.2.0",
+        manifest="poolers/pgcat/pgcat.yaml",
+        release="pgcat",
+        port=6432,
+        mode="session",
+        pod_labels="app.kubernetes.io/name=pgcat,app.kubernetes.io/instance=pgcat",
+        version="v1.2.0",
+        placeholders={
+            "namespace": "${PG_NAMESPACE}",
+            "image": "${PGCAT_IMAGE}",
+            "replicas": "${PGCAT_REPLICAS}",
+            "upstream": "${PG_UPSTREAM_HOST}",
+            "password_json": "${PGCAT_USER_PASSWORD}",
+            "admin_password_json": "${PGCAT_ADMIN_PASSWORD}",
+        },
     ),
 }
+
+
+def _scram_sha_256(password: str, *, salt: bytes, iterations: int = 4096) -> str:
+    """Собирает SCRAM-SHA-256-верификатор в формате PostgreSQL.
+
+    PgDoorman принимает клиентский пароль только как MD5- или
+    SCRAM-верификатор. SCRAM выбран потому, что MD5 в PostgreSQL 18 объявлен
+    устаревшим и будет удалён; формат совпадает с pg_authid.rolpassword.
+    """
+
+    salted = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    )
+    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+
+    def b64(value: bytes) -> str:
+        return base64.b64encode(value).decode("ascii")
+
+    return (
+        f"SCRAM-SHA-256${iterations}:{b64(salt)}"
+        f"${b64(stored_key)}:{b64(server_key)}"
+    )
 
 
 class ExternalPooler:
@@ -94,23 +197,59 @@ class ExternalPooler:
     def render(self) -> str:
         """Подставляет upstream, число реплик и пароль пользователя.
 
-        Пароль кодируется как TOML-строка через JSON: экранирование кавычек
-        и обратных косых черт у TOML и JSON совпадает, а руками собирать
-        строку из пароля с спецсимволами нельзя.
+        Формат пароля зависит от реализации: PgDog и PgCat получают
+        JSON-строку (экранирование совпадает с TOML), Odyssey — строку в
+        двойных кавычках, PgDoorman — SCRAM-SHA-256-верификатор.
+
+        PgDoorman не принимает пароль открытым текстом: для клиентской
+        аутентификации ему нужен SCRAM-SHA-256-верификатор. Соль выводится
+        из namespace и пользователя, а не из random: иначе каждый `apply`
+        менял бы ConfigMap и запускал лишнюю раскатку при том же пароле.
         """
 
         text = (REPO_ROOT / self.spec.manifest).read_text(encoding="utf-8")
+        password = self.variant.credential()
+        if self.spec.placeholders.get("password_quoted") and (
+            '"' in password or "\n" in password or "\r" in password
+        ):
+            # Лексер Odyssey раскрывает только \" и не умеет вернуть кавычку
+            # в значение, поэтому такой пароль молча сломал бы аутентификацию.
+            raise ValueError(
+                f"{self.name}: пароль с двойной кавычкой или переводом строки "
+                "не поддерживается этим пулером; стенд генерирует URL-safe "
+                "пароль, для своего секрета возьмите token_urlsafe"
+            )
+        password_json = json.dumps(password)
+        scram_salt = hashlib.sha256(
+            f"pgdoorman:{self.config.namespace}:{self.variant.user}".encode()
+        ).digest()[:16]
+        values = {
+            "namespace": self.config.namespace,
+            "image": self.spec.image,
+            "replicas": str(self.config.pooler_replicas),
+            "upstream": self.variant.service_host,
+            "password_json": password_json,
+            "admin_password_json": password_json,
+            # Odyssey unescapes только \" и не трогает \\, поэтому JSON-строка
+            # с обратными косыми чертами дошла бы до пулера искажённой.
+            "password_quoted": '"' + password.replace('"', '\\"') + '"',
+            "password_scram": _scram_sha_256(password, salt=scram_salt),
+        }
         # Простой replace, а не string.Template: в комментариях манифеста есть
         # "$(kubectl ...)", и Template счёл бы это битой подстановкой.
-        replacements = {
-            "${PG_NAMESPACE}": self.config.namespace,
-            "${PGDOG_IMAGE}": self.spec.image,
-            "${PGDOG_REPLICAS}": str(self.config.pooler_replicas),
-            "${PG_UPSTREAM_HOST}": self.variant.service_host,
-            "${PGDOG_USER_CREDENTIAL}": json.dumps(self.variant.credential()),
-        }
-        for placeholder, value in replacements.items():
+        for key, placeholder in self.spec.placeholders.items():
+            try:
+                value = values[key]
+            except KeyError:
+                raise ValueError(
+                    f"{self.name}: неизвестная подстановка {placeholder} ({key})"
+                ) from None
             text = text.replace(placeholder, value)
+        leftover = sorted(set(_PLACEHOLDER.findall(text)))
+        if leftover:
+            raise ValueError(
+                f"{self.name}: не подставлены переменные {', '.join(leftover)}"
+            )
         return text
 
     def install(self) -> None:
