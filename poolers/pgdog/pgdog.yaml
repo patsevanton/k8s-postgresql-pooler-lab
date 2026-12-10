@@ -4,7 +4,7 @@
 # (`python3 run.py pooler --pooler pgdog`), вручную — через envsubst:
 #
 #   export PG_NAMESPACE=postgresql-lab
-#   export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.63
+#   export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.67
 #   export PGDOG_REPLICAS=3
 #   export PG_UPSTREAM_HOST=pg-0.postgresql-lab.svc.cluster.local
 #   export PGDOG_USER_CREDENTIAL="$(kubectl get secret pg-lab \
@@ -129,6 +129,11 @@ spec:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: DoNotSchedule
+          # Считаются только поды текущего ReplicaSet: без этого при
+          # раскатке в расчёт попадают ещё не удалённые старые поды, и после
+          # их удаления три реплики остаются в двух зонах (2 + 1 + 0).
+          matchLabelKeys:
+            - pod-template-hash
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: pgdog

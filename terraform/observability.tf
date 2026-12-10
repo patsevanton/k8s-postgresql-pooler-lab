@@ -83,7 +83,7 @@ resource "helm_release" "prometheus_operator_crds" {
 resource "helm_release" "victoriametrics" {
   name             = "vmks"
   chart            = "oci://ghcr.io/victoriametrics/helm-charts/victoria-metrics-k8s-stack"
-  version          = "0.99.1"
+  version          = "0.100.1"
   namespace        = "vmks"
   create_namespace = true
   timeout          = 900
@@ -185,7 +185,16 @@ resource "helm_release" "victoriametrics" {
       # доступен из живой зоны и продолжает reconcile.
       victoria-metrics-operator = {
         priorityClassName = "vmks-critical"
-        replicaCount      = 2
+        # CRD оператора — обычные шаблоны релиза, а не каталог crds/.
+        # Helm ставит crds/ только при первой установке и никогда не
+        # обновляет, поэтому апгрейд на 0.100.1 не добавил CRD VMEstimator,
+        # и новый оператор 0.76.0 падал на старте с «VMEstimator is missing
+        # at Kubernetes CRDs». С plain = false CRD входят в манифест релиза
+        # и обновляются вместе с ним.
+        crds = {
+          plain = false
+        }
+        replicaCount = 2
         podDisruptionBudget = {
           enabled      = true
           minAvailable = 1

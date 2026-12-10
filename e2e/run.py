@@ -258,6 +258,14 @@ def pooler_scenario(
     metrics["describe"] = pooler.describe()
     metrics["pods"] = pooler.pods()
     invariants["pods_expected"] = len(pooler.pods()) >= config.pooler_replicas
+    # Пулер, как и PostgreSQL, должен занимать разные зоны: две реплики в
+    # одной зоне теряются вместе с ней.
+    pooler_zones = {
+        zone
+        for zone in (metrics["describe"].get("zones") or {}).values()
+        if zone
+    }
+    invariants["zones"] = len(pooler_zones) >= min(3, config.pooler_replicas)
 
     try:
         metrics["server_version"] = service_probe(

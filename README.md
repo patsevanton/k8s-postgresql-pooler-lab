@@ -125,7 +125,7 @@ e2e рендерит их сам; вручную это делается так:
 
 ```bash
 export PG_NAMESPACE=postgresql-lab
-export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.63
+export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.67
 export PGDOG_REPLICAS=3
 export PG_UPSTREAM_HOST=pg-0.postgresql-lab.svc.cluster.local
 export PGDOG_USER_CREDENTIAL="$(kubectl -n postgresql-lab get secret pg-lab \
@@ -148,6 +148,9 @@ kubectl rollout status deployment/pgdog -n postgresql-lab --timeout=300s
 - `healthcheck_port = 8080` — HTTP-эндпоинт для readiness и liveness; без него
   под готов сразу после старта процесса, хотя пул к PostgreSQL ещё не поднят;
 - PDB `maxUnavailable: 1`, чтобы при трёх репликах всегда оставались две;
+- spread по зонам с `matchLabelKeys: [pod-template-hash]`: без него при
+  раскатке в расчёт попадают ещё не удалённые поды старого ReplicaSet, и
+  после их удаления три реплики остаются в двух зонах (2 + 1 + 0);
 - `PG_UPSTREAM_HOST` — сервис конкретного экземпляра, а не общий
   балансировщик: иначе замер смешивал бы три разные базы.
 
@@ -190,11 +193,31 @@ failed-транзакции, `target_host` и `target_port`, `pooler_kind`, пи
 Отчёты складываются в `e2e/artifacts/<run_id>/report.json` и `report.md`.
 Каталог в `.gitignore`: в отчёт попадают адреса подов и узлов.
 
+## Результаты прогона
+
+Первый живой прогон на шести узлах (4 vCPU, 32 ГБ) в зонах `ru-central1-a`,
+`-d`, `-e`: три PostgreSQL, три реплики PgDog, пять генераторов по 48
+клиентов (240 соединений), 600 секунд, INSERT строки 4096 байт.
+
+| Путь | TPS | p50, мс | p95, мс | p99, мс | Failed |
+|---|---|---|---|---|---|
+| Сервис `pg-0:5432` | 14 920 | 14.4 | 32.1 | 53.4 | 0 |
+| PgDog `pgdog:6432` | 14 798 | 15.4 | 27.0 | 39.4 | 0 |
+
+Разница по TPS — 0.8 %, меньше разброса между генераторами: оба пути
+упираются в CPU самого `pg-0`. Пик пода — 2.9 ядра при лимите 3, то есть
+96–99 %; генераторы при этом занимали около 180 m из 2000 m, так что клиент
+не был ограничением. PgDog держал 509 m из 1000 m на самой горячей реплике.
+
+Числа — один прогон без повторов. Удаление пода пулера: первая успешная
+запись через 2.7–2.9 с, Deployment возвращается в готовность сам.
+
 ## Ограничения
 
-- **Живого прогона ещё не было.** Манифесты и код проверены разбором YAML и
-  `py_compile`. Поведение PgDog под нагрузкой и после удаления пода не
-  измерено; числа в отчётах появятся после `terraform apply` и прогона.
+- **Один прогон, без повторов.** Числа выше показывают, что стенд работает
+  и где его потолок, а не заменяют серию замеров; TPS ограничен лимитом CPU
+  экземпляра PostgreSQL, поэтому для сравнения пулеров нужен либо больший
+  лимит пода, либо несколько прогонов.
 - **Нет репликации и failover.** Три экземпляра независимы. Смена primary,
   RPO и восстановление кластера здесь не проверяются — для этого нужен стенд
   с оператором или Patroni.
@@ -210,6 +233,33 @@ failed-транзакции, `target_host` и `target_port`, `pooler_kind`, пи
 - **Генераторы нагрузки делят узлы с базами.** e2e ставит их на узлы без
   целевого пода; если узлов меньше двух, генератор окажется рядом с базой и
   TPS будет занижен.
+
+## Обновление компонентов
+
+Версии провайдеров Terraform закреплены в
+[`terraform/versions.tf`](terraform/versions.tf), Helm-чартов — в
+[`terraform/observability.tf`](terraform/observability.tf), образ PgDog — в
+[`e2e/lab/poolers.py`](e2e/lab/poolers.py). CRD оператора VictoriaMetrics
+ставятся шаблонами релиза (`crds.plain = false` в values), поэтому
+`terraform apply` обновляет их вместе с оператором.
+
+Если стенд поднят версией чарта до 0.100.1, CRD оператора приехали из
+каталога `crds/`, который Helm обновляет только при первой установке. Перед
+первым `terraform apply` их нужно один раз перевести под управление релиза,
+иначе оператор 0.76.0 падает на старте с `VMEstimator is missing at
+Kubernetes CRDs`:
+
+```bash
+for crd in $(kubectl get crd -o name | grep operator.victoriametrics.com); do
+  kubectl annotate "$crd" meta.helm.sh/release-name=vmks \
+    meta.helm.sh/release-namespace=vmks --overwrite
+  kubectl label "$crd" app.kubernetes.io/managed-by=Helm --overwrite
+done
+cd terraform && terraform apply
+```
+
+Свежая установка этой миграции не требует: CRD создаются сразу как часть
+релиза.
 
 ## Удаление
 
