@@ -185,14 +185,28 @@ resource "helm_release" "victoriametrics" {
       # доступен из живой зоны и продолжает reconcile.
       victoria-metrics-operator = {
         priorityClassName = "vmks-critical"
-        # CRD оператора — обычные шаблоны релиза, а не каталог crds/.
-        # Helm ставит crds/ только при первой установке и никогда не
-        # обновляет, поэтому апгрейд на 0.100.1 не добавил CRD VMEstimator,
-        # и новый оператор 0.76.0 падал на старте с «VMEstimator is missing
-        # at Kubernetes CRDs». С plain = false CRD входят в манифест релиза
-        # и обновляются вместе с ним.
+        # CRD оператора лежат в каталоге crds/ чарта, а Helm применяет этот
+        # каталог только при install: при helm upgrade CRD остаются прежними.
+        # Оператор 0.76.0 (стек 0.100.x) падает на старте, если нужного вида
+        # CRD нет — так появился VMEstimator. Штатный хук чарта
+        # pre-install,pre-upgrade запускает Job, который распаковывает
+        # вшитый crd.yaml.bz2 и делает kubectl apply --server-side, поэтому
+        # ручной шаг при обновлении не нужен.
+        #
+        # Ключ указан с префиксом сабчарта: в чарте victoria-metrics-operator
+        # тот же флаг называется crds.upgrade.enabled, но на стеке вариант
+        # без префикса Helm молча проигнорирует.
+        #
+        # forceConflicts добавляет к kubectl apply флаг --force-conflicts.
+        # Без него хук падает с BackoffLimitExceeded, если CRD уже кому-то
+        # принадлежат по server-side apply: так вышло на стенде, где CRD
+        # какое-то время ставились шаблонами релиза (crds.plain = false),
+        # и владельцем полей стал terraform-provider-helm.
         crds = {
-          plain = false
+          upgrade = {
+            enabled        = true
+            forceConflicts = true
+          }
         }
         replicaCount = 2
         podDisruptionBudget = {

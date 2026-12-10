@@ -239,27 +239,49 @@ failed-транзакции, `target_host` и `target_port`, `pooler_kind`, пи
 Версии провайдеров Terraform закреплены в
 [`terraform/versions.tf`](terraform/versions.tf), Helm-чартов — в
 [`terraform/observability.tf`](terraform/observability.tf), образ PgDog — в
-[`e2e/lab/poolers.py`](e2e/lab/poolers.py). CRD оператора VictoriaMetrics
-ставятся шаблонами релиза (`crds.plain = false` в values), поэтому
-`terraform apply` обновляет их вместе с оператором.
+[`e2e/lab/poolers.py`](e2e/lab/poolers.py).
 
-Если стенд поднят версией чарта до 0.100.1, CRD оператора приехали из
-каталога `crds/`, который Helm обновляет только при первой установке. Перед
-первым `terraform apply` их нужно один раз перевести под управление релиза,
-иначе оператор 0.76.0 падает на старте с `VMEstimator is missing at
-Kubernetes CRDs`:
+Отдельного внимания требуют CRD оператора VictoriaMetrics: Helm применяет
+каталог `crds/` чарта только при `install`, а при `helm upgrade` CRD остаются
+прежними. Оператор 0.76.0 из стека 0.100.x требует CRD `VMEstimator` и без
+него намеренно завершается на старте с `VMEstimator is missing at Kubernetes
+CRDs` — под уходит в `CrashLoopBackOff`, релиз — в `failed`. Поэтому в values
+включён штатный хук чарта:
 
-```bash
-for crd in $(kubectl get crd -o name | grep operator.victoriametrics.com); do
-  kubectl annotate "$crd" meta.helm.sh/release-name=vmks \
-    meta.helm.sh/release-namespace=vmks --overwrite
-  kubectl label "$crd" app.kubernetes.io/managed-by=Helm --overwrite
-done
-cd terraform && terraform apply
+```hcl
+victoria-metrics-operator = {
+  crds = {
+    upgrade = {
+      enabled        = true
+      forceConflicts = true
+    }
+  }
+}
 ```
 
-Свежая установка этой миграции не требует: CRD создаются сразу как часть
-релиза.
+Хук `pre-install,pre-upgrade` запускает Job `vmks-crds-upgrade-crds`: он
+распаковывает вшитый в чарт `crd.yaml.bz2` и применяет его через
+`kubectl apply --server-side`. Ручной шаг при обновлении не нужен.
+
+`forceConflicts` добавляет к `kubectl apply` флаг `--force-conflicts`. Без
+него хук падает с `BackoffLimitExceeded` и ошибкой вида `Apply failed with 1
+conflict: conflict with "terraform-provider-helm_v3.3.0_x5" ...
+.spec.versions`, если CRD уже кому-то принадлежат по server-side apply.
+Именно это случилось на стенде, где CRD какое-то время ставились шаблонами
+релиза (`crds.plain = false`) и владельцем полей стал провайдер Helm.
+
+Ключи указаны с префиксом сабчарта: в чарте `victoria-metrics-operator` те же
+флаги называются `crds.upgrade.enabled` и `crds.upgrade.forceConflicts`, но на
+стеке вариант без префикса Helm молча проигнорирует.
+
+Если флаг всё-таки отключён, CRD применяются вручную до `terraform apply`:
+
+```bash
+helm pull oci://ghcr.io/victoriametrics/helm-charts/victoria-metrics-k8s-stack \
+  --version 0.100.1 --untar --untardir /tmp/vmks
+kubectl apply --server-side -f \
+  /tmp/vmks/victoria-metrics-k8s-stack/charts/victoria-metrics-operator/crds/crds/crd.yaml
+```
 
 ## Удаление
 
