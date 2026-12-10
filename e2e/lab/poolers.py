@@ -38,13 +38,13 @@ class PoolerSpec:
 POOLERS: dict[str, PoolerSpec] = {
     "pgdog": PoolerSpec(
         name="pgdog",
-        image="ghcr.io/pgdogdev/pgdog:v0.1.63",
+        image="ghcr.io/pgdogdev/pgdog:v0.1.67",
         manifest="poolers/pgdog/pgdog.yaml",
         release="pgdog",
         port=6432,
         mode="session",
         pod_labels="app.kubernetes.io/name=pgdog,app.kubernetes.io/instance=pgdog",
-        version="v0.1.63",
+        version="v0.1.67",
     ),
 }
 
@@ -138,7 +138,12 @@ class ExternalPooler:
             except KubectlError:
                 return False
             status = deployment.raw.get("status") or {}
-            return (status.get("readyReplicas") or 0) >= desired
+            # status.replicas считает все неудалённые поды: во время раскатки
+            # их больше desired, и без этой проверки сценарий видел 4 пода и
+            # раскладку 2 + 1 + 0 вместо трёх зон.
+            return (status.get("readyReplicas") or 0) >= desired and (
+                status.get("replicas") or 0
+            ) == desired
 
         self.kubectl.wait_for(
             ready,
