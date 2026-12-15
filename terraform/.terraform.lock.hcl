@@ -44,21 +44,21 @@ provider "registry.terraform.io/hashicorp/kubernetes" {
 }
 
 provider "registry.terraform.io/yandex-cloud/yandex" {
-  version     = "0.262.0"
-  constraints = "~> 0.262.0"
+  version     = "0.266.0"
+  constraints = "~> 0.266.0"
   hashes = [
-    "h1:7p8fqhBthzKKiD2q1ejtHdG7M6ey4HCW0oDCOCxY7+0=",
-    "zh:04e91b79bddd541cb0eec8c66dd9d4533c2fae63e1c31dbac74563d688235177",
-    "zh:1ae662d25707fd1e8a52932925d53ef2c1b2da8291021334c3eabf21a845adc8",
-    "zh:21f11a4d20adcd421a8300c1c25f6bc175c8626162dca6e854ab1aaa8eb50a14",
-    "zh:7a9bda9cce12faf4446e9c68e2832f2af7bb53af760bf082931259d39c340710",
-    "zh:7b2b4ca6732ceb544532a97c8d87fc3ec1edcbbcfa44ae738f526ff5d95e69de",
-    "zh:b24b258cb4a08ef6673c91a20c3f172ef740e0615618d4121e986044f491d4c7",
-    "zh:c1910867cf325e6953dcc3c4e2319eb89e535e7ed22e73d05197606874d0a941",
-    "zh:c5b10da6dd8f6ac4edf308d57bf34fe4abe1cf14ce6eaf6d5e2e3c24642aa09a",
-    "zh:d863edf3b7c601120ad1a60b4c5346ca02b771dfe6ac04a55ff924105376a0a2",
-    "zh:dfbb43003d9b06e10c2d2c9100abe6d362cf167b81a9601f5e5a4778278a9a81",
-    "zh:e307f384d60a81a7c94f766b1abb68b78ac719041562b2f261bc165012c6ac81",
-    "zh:f935ed85757fc7231cabef18cef288036084a5b57614a6e9ad3595eae49f7ae8",
+    "h1:VqtCfoh6l+8ZNph86Ikq7lS+veJFTsf+I+/qnis0boU=",
+    "zh:12bb98d3202c51974f0753f271d7eeab6109764cfb8ca7cbdd5b6fdb586de2cf",
+    "zh:3441f3be86005d3e14ee4ba81458d696c2eacd70043fc894bcafe89f58a8b5c8",
+    "zh:5dc43d1cc9aad7c587fbffcfc01ed9f8cec5b99cdd54174b2a259f2b15ed00e8",
+    "zh:640d5be6100dc4764097fa93dce8ee0703ca5e97801464cf26562a2ab6ee794a",
+    "zh:661e17b7e08b63fc8fc0fc3f669a10e09b9603f10b13de41791517e88095e63d",
+    "zh:81f54a335687458ae7a0c3c0e87373dfb53fac031a194de5cf98df32ecb5cb7d",
+    "zh:931bf488634196af390a85c8ffa8d32cf3e8ce032bace46ceca8ac83c614dc14",
+    "zh:a8c66b00b89ebffabeb6d78d86fc17e94b09217cbf854436558b96fbda7c9bdd",
+    "zh:afb9a50ca06b2583700d6fb101bf2566563794067588ba98b668b68b60734fd9",
+    "zh:b43e03cf4e1103474b9749cbdccb59881734d07e81407d03fb5117f8d50af80f",
+    "zh:ef6ec36bcdb30314758c71c2d41b020739c02580cf646b368d32c5d33937fe5e",
+    "zh:ff8b65df810330a421d51ead3d37cdc8736ad2ab5cf77a0253424942f0624bb5",
   ]
 }

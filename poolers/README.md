@@ -57,7 +57,7 @@ python3 run.py load    --pooler <имя>
 
 | Параметр | Значение | Почему |
 |---|---|---|
-| образ | `ghcr.io/pgdogdev/pgdog:v0.1.67` | открытая часть, без enterprise |
+| образ | `ghcr.io/pgdogdev/pgdog:v0.1.68` | открытая часть, без enterprise |
 | аутентификация | `users.toml`, пароль из `pg-lab` | нет `auth_query` в ванильном PostgreSQL |
 | health | HTTP на 8080 | readiness не врёт, пока пул не поднялся |
 
@@ -138,7 +138,7 @@ SCRAM-SHA-256: MD5 в PostgreSQL 18 объявлен устаревшим. Ве�
 | Альтернатива | Образ | Состояние | В стенде |
 |---|---|---|---|
 | pgBouncer | образ дистрибутива | baseline | нет: точку отсчёта даёт прямой путь `pg-N:5432`; отдельная установка необязательна |
-| [PgDog](https://github.com/pgdogdev/pgdog) | `ghcr.io/pgdogdev/pgdog:v0.1.67` | активен | да, `--pooler pgdog` |
+| [PgDog](https://github.com/pgdogdev/pgdog) | `ghcr.io/pgdogdev/pgdog:v0.1.68` | активен | да, `--pooler pgdog` |
 | [Odyssey](https://github.com/yandex/odyssey) | `ghcr.io/yandex/odyssey:1.5.5` | активен: `v1.5.5` от 09.12.2026 | да, `--pooler odyssey` |
 | [PgDoorman](https://github.com/ozontech/pg_doorman) | `ghcr.io/ozontech/pg_doorman:v3.12.0` | активен: `v3.12.0` от 03.12.2026 | да, `--pooler pgdoorman` |
 | [Supavisor](https://github.com/supabase/supavisor) | `supabase/supavisor` | активен: `v2.10.4` от 07.12.2026 | нет: tenant-модель и отдельная PostgreSQL для метаданных |
