@@ -51,13 +51,13 @@ class PoolerSpec:
 POOLERS: dict[str, PoolerSpec] = {
     "pgdog": PoolerSpec(
         name="pgdog",
-        image="ghcr.io/pgdogdev/pgdog:v0.1.67",
+        image="ghcr.io/pgdogdev/pgdog:v0.1.68",
         manifest="poolers/pgdog/pgdog.yaml",
         release="pgdog",
         port=6432,
         mode="session",
         pod_labels="app.kubernetes.io/name=pgdog,app.kubernetes.io/instance=pgdog",
-        version="v0.1.67",
+        version="v0.1.68",
         placeholders={
             "namespace": "${PG_NAMESPACE}",
             "image": "${PGDOG_IMAGE}",

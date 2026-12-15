@@ -130,7 +130,7 @@ e2e рендерит их сам; вручную это делается чер�
 
 | Реализация | Образ | Манифест | Команда e2e |
 |---|---|---|---|
-| PgDog | `ghcr.io/pgdogdev/pgdog:v0.1.67` | [`poolers/pgdog/pgdog.yaml`](poolers/pgdog/pgdog.yaml) | `--pooler pgdog` |
+| PgDog | `ghcr.io/pgdogdev/pgdog:v0.1.68` | [`poolers/pgdog/pgdog.yaml`](poolers/pgdog/pgdog.yaml) | `--pooler pgdog` |
 | Odyssey | `ghcr.io/yandex/odyssey:1.5.5` | [`poolers/odyssey/odyssey.yaml`](poolers/odyssey/odyssey.yaml) | `--pooler odyssey` |
 | PgDoorman | `ghcr.io/ozontech/pg_doorman:v3.12.0` | [`poolers/pgdoorman/pgdoorman.yaml`](poolers/pgdoorman/pgdoorman.yaml) | `--pooler pgdoorman` |
 | PgCat | `ghcr.io/postgresml/pgcat:v1.2.0` | [`poolers/pgcat/pgcat.yaml`](poolers/pgcat/pgcat.yaml) | `--pooler pgcat` |
@@ -145,7 +145,7 @@ e2e рендерит их сам; вручную это делается чер�
 
 ```bash
 export PG_NAMESPACE=postgresql-lab
-export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.67
+export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.68
 export PGDOG_REPLICAS=3
 export PG_UPSTREAM_HOST=pg-0.postgresql-lab.svc.cluster.local
 export PGDOG_USER_CREDENTIAL="$(kubectl -n postgresql-lab get secret pg-lab \
@@ -331,7 +331,7 @@ conflict: conflict with "terraform-provider-helm_v3.3.0_x5" ...
 
 ```bash
 helm pull oci://ghcr.io/victoriametrics/helm-charts/victoria-metrics-k8s-stack \
-  --version 0.100.1 --untar --untardir /tmp/vmks
+  --version 0.100.2 --untar --untardir /tmp/vmks
 kubectl apply --server-side -f \
   /tmp/vmks/victoria-metrics-k8s-stack/charts/victoria-metrics-operator/crds/crds/crd.yaml
 ```
