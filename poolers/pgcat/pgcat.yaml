@@ -48,8 +48,9 @@ data:
     log_client_disconnections = true
 
     [pools.lab]
-    # Постоянные соединения: одно серверное на клиента до отключения.
-    pool_mode = "session"
+    # Режим и размер пула задаются плейсхолдерами: session — основной замер,
+    # transaction — отдельный сценарий проверки транзакционного режима.
+    pool_mode = "${PG_POOL_MODE}"
     default_role = "primary"
     # Один upstream и ни одной реплики: разбор запросов и read/write split
     # здесь только добавили бы шум.
@@ -61,7 +62,7 @@ data:
     # PgCat сам ходит в PostgreSQL этим пользователем: server_password не
     # задан, поэтому клиентский пароль используется и для backend.
     password = ${PGCAT_USER_PASSWORD}
-    pool_size = 90
+    pool_size = ${PG_POOL_SIZE}
     statement_timeout = 0
 
     [pools.lab.shards.0]

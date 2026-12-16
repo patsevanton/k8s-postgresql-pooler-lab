@@ -6,6 +6,8 @@
     python3 run.py install                    # три экземпляра PostgreSQL
     python3 run.py install --pooler pgdog     # PostgreSQL и PgDog
     python3 run.py pooler --pooler pgdog      # только пулер и проверка пути
+    python3 run.py transaction --pooler pgdog --pooler-mode transaction \
+        --pooler-pool-size 1                  # transaction mode
     python3 run.py collect --pooler pgdog     # версии, запись, PDB
     python3 run.py load --pooler pgdog        # TPS и перцентили
     python3 run.py all --pooler pgdog         # install + collect
@@ -34,6 +36,12 @@ from lab.report import RunReport, utc_now
 from variants.vanilla import VanillaPostgres
 
 CLASSES = {"vanilla": VanillaPostgres}
+
+# Столько клиентов запускает проверка мультиплексирования transaction mode.
+# Пул на все реплики должен быть меньше, чтобы в session mode клиенты
+# упёрлись в нехватку серверных соединений, а в transaction — разделили их.
+TRANSACTION_CLIENTS = 12
+TRANSACTION_LOAD_SECONDS = 5
 
 
 def kube(config: Config) -> Kubectl:
@@ -506,18 +514,10 @@ def pg_settings(variant) -> dict[str, str]:
     return settings
 
 
-def load(
-    variant, report: RunReport, config: Config, path: str = "service"
-) -> None:
-    """Нагрузочный профиль pgbench: TPS, перцентили и пики ресурсов.
-
-    Путь `service` идёт напрямую в сервис pg-N, путь `pooler` — через
-    внешний пулер. Хост и порт берутся из варианта: у PgDog порт 6432, а не
-    5432, поэтому порт нельзя зашивать в генератор.
-    """
+def prepare_load_table(variant) -> None:
+    """Создаёт схему и таблицу нагрузки через прямой путь к экземпляру."""
 
     variant.wait_ready()
-
     database = variant.database
     variant.psql("CREATE SCHEMA IF NOT EXISTS e2e", database=database)
     variant.psql(
@@ -541,6 +541,12 @@ def load(
     except KubectlError:
         pass
 
+
+def load_placement(
+    variant, config: Config
+) -> tuple[str | None, tuple[str, ...], int]:
+    """Узлы для генераторов и их число: без узла целевого экземпляра."""
+
     try:
         target_node = variant.kubectl.pod_node(variant.target_pod())
     except (KubectlError, TimeoutError):
@@ -550,10 +556,22 @@ def load(
     ]
     if load_nodes:
         generators = min(config.load_generators or len(load_nodes), len(load_nodes))
-        nodes: tuple[str, ...] = tuple(load_nodes[:generators])
-    else:
-        generators = config.load_generators or 1
-        nodes = ()
+        return target_node, tuple(load_nodes[:generators]), generators
+    return target_node, (), config.load_generators or 1
+
+
+def load(
+    variant, report: RunReport, config: Config, path: str = "service"
+) -> None:
+    """Нагрузочный профиль pgbench: TPS, перцентили и пики ресурсов.
+
+    Путь `service` идёт напрямую в сервис pg-N, путь `pooler` — через
+    внешний пулер. Хост и порт берутся из варианта: у PgDog порт 6432, а не
+    5432, поэтому порт нельзя зашивать в генератор.
+    """
+
+    prepare_load_table(variant)
+    target_node, nodes, generators = load_placement(variant, config)
 
     if path == "pooler":
         host = variant.pooler_host()
@@ -587,6 +605,7 @@ def load(
             database=variant.database,
             secret=variant.credential(),
             sslmode=variant.sslmode,
+            protocol=config.load_protocol,
         ),
     )
     client.create()
@@ -630,6 +649,12 @@ def load(
         "target_host": host,
         "target_port": port,
         "pooler_kind": variant.pooler_kind,
+        "pooler_mode": (
+            variant.external_pooler.mode
+            if path == "pooler" and variant.external_pooler is not None
+            else "direct"
+        ),
+        "load_protocol": config.load_protocol,
         "clients": config.load_clients,
         "jobs": config.load_jobs,
         "clients_total": config.load_clients * result.generators,
@@ -658,11 +683,120 @@ def load(
     )
 
 
+def transaction_checks(
+    variant, pooler: ExternalPooler, report: RunReport, config: Config
+) -> None:
+    """Проверяет transaction mode: атомарность и мультиплексирование.
+
+    Атомарность проверяется через BEGIN/ROLLBACK и BEGIN/COMMIT. Затем
+    запускается pgbench с числом клиентов больше суммарного размера пула:
+    в transaction mode клиенты делят серверные соединения между
+    транзакциями, а в session mode упёрлись бы в checkout timeout.
+    """
+
+    metrics: dict[str, Any] = {
+        "pooler": pooler.name,
+        "mode": pooler.mode,
+        "pool_size": config.pooler_pool_size,
+        "replicas": config.pooler_replicas,
+        "transaction_clients": TRANSACTION_CLIENTS,
+    }
+    invariants: dict[str, bool] = {}
+
+    def query(sql: str) -> str:
+        return service_probe(
+            variant, host=pooler.host, port=pooler.port, sql=sql
+        ).strip()
+
+    try:
+        query("DROP TABLE IF EXISTS e2e_tx")
+        query("CREATE TABLE e2e_tx (id serial primary key, v text)")
+        query("BEGIN; INSERT INTO e2e_tx(v) VALUES ('rollback'); ROLLBACK;")
+        rolled_back = int(query("SELECT count(*) FROM e2e_tx WHERE v = 'rollback'"))
+        metrics["rollback_rows"] = rolled_back
+        invariants["rollback_discarded"] = rolled_back == 0
+        query("BEGIN; INSERT INTO e2e_tx(v) VALUES ('commit'); COMMIT;")
+        committed = int(query("SELECT count(*) FROM e2e_tx WHERE v = 'commit'"))
+        metrics["commit_rows"] = committed
+        invariants["commit_persisted"] = committed == 1
+    except (KubectlError, TimeoutError, ValueError) as exc:
+        invariants["rollback_discarded"] = False
+        invariants["commit_persisted"] = False
+        metrics["transaction_error"] = str(exc)[:300]
+
+    try:
+        prepare_load_table(variant)
+    except (KubectlError, TimeoutError) as exc:
+        metrics["multiplex_error"] = str(exc)[:300]
+        invariants["multiplex_finished"] = False
+        invariants["multiplex_transactions"] = False
+        invariants["multiplex_no_failed"] = False
+    else:
+        _, load_nodes, _ = load_placement(variant, config)
+        # Один генератор на узле без целевого экземпляра: клиенты не делят
+        # CPU с PostgreSQL, а весь пул доступен им одним.
+        nodes = tuple(load_nodes[:1]) if load_nodes else ()
+        metrics["load_node"] = nodes[0] if nodes else None
+        client = LoadClient(
+            variant.kubectl,
+            LoadConfig(
+                namespace=config.namespace,
+                name="e2e-tx-load",
+                clients=TRANSACTION_CLIENTS,
+                jobs=min(config.load_jobs, TRANSACTION_CLIENTS),
+                seconds=TRANSACTION_LOAD_SECONDS,
+                payload_bytes=64,
+                generators=1,
+                nodes=nodes,
+                service_host=pooler.host,
+                service_port=pooler.port,
+                user=variant.user,
+                database=variant.database,
+                secret=variant.credential(),
+                sslmode=variant.sslmode,
+                protocol="simple",
+            ),
+        )
+        try:
+            client.create()
+            client.wait_finished(timeout=90)
+            result = client.result()
+            result_data = result.to_dict()
+            metrics["multiplex_tps"] = result_data.get("tps")
+            metrics["multiplex_transactions"] = result_data.get("transactions")
+            metrics["multiplex_failed"] = result_data.get("failed")
+            metrics["multiplex_rc"] = result_data.get("rc")
+            metrics["multiplex_p99_ms"] = result_data.get("p99_ms")
+            invariants["multiplex_finished"] = result.rc == 0
+            invariants["multiplex_transactions"] = bool(result.transactions)
+            invariants["multiplex_no_failed"] = (
+                result.failed in {0, None} and result.transactions is not None
+            )
+        except (KubectlError, TimeoutError) as exc:
+            metrics["multiplex_error"] = str(exc)[:300]
+            logs = client.logs()
+            if logs:
+                metrics["multiplex_log_tail"] = logs[-500:]
+            invariants["multiplex_finished"] = False
+            invariants["multiplex_transactions"] = False
+            invariants["multiplex_no_failed"] = False
+        finally:
+            client.delete()
+
+    report.add_scenario(
+        variant.name,
+        "transaction",
+        "pass" if invariants and all(invariants.values()) else "fail",
+        metrics=metrics,
+        invariants=invariants,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "command",
-        choices=["install", "collect", "pooler", "load", "all"],
+        choices=["install", "collect", "pooler", "transaction", "load", "all"],
     )
     parser.add_argument("--variants", default="")
     parser.add_argument(
@@ -676,6 +810,18 @@ def main() -> int:
         type=int,
         default=0,
         help="реплик внешнего пулера (по умолчанию 3)",
+    )
+    parser.add_argument(
+        "--pooler-mode",
+        choices=["session", "transaction"],
+        default="",
+        help="режим пулинга (по умолчанию session)",
+    )
+    parser.add_argument(
+        "--pooler-pool-size",
+        type=int,
+        default=0,
+        help="серверных соединений на реплику пулера (по умолчанию 90)",
     )
     parser.add_argument(
         "--target",
@@ -698,11 +844,21 @@ def main() -> int:
         default="",
         help="пути нагрузки через запятую: service,pooler",
     )
+    parser.add_argument(
+        "--load-protocol",
+        choices=["simple", "extended", "prepared"],
+        default="",
+        help="протокол pgbench (по умолчанию prepared)",
+    )
     args = parser.parse_args()
 
     config = Config.from_env()
     if args.pooler_replicas:
         config = replace(config, pooler_replicas=args.pooler_replicas)
+    if args.pooler_mode:
+        config = replace(config, pooler_mode=args.pooler_mode)
+    if args.pooler_pool_size:
+        config = replace(config, pooler_pool_size=args.pooler_pool_size)
     if args.target:
         config = replace(config, target=args.target)
     if args.load_clients:
@@ -721,6 +877,8 @@ def main() -> int:
         if unknown:
             parser.error(f"неизвестные пути нагрузки: {', '.join(unknown)}")
         config = replace(config, load_paths=paths)
+    if args.load_protocol:
+        config = replace(config, load_protocol=args.load_protocol)
     selected = tuple(v.strip() for v in args.variants.split(",") if v.strip()) or None
     report = RunReport(
         run={
@@ -747,7 +905,22 @@ def main() -> int:
         pooler = build_pooler(pooler_name, owner)
         report.run["pooler"] = pooler.name
         report.run["pooler_port"] = pooler.port
+        report.run["pooler_mode"] = pooler.mode
+        report.run["pooler_pool_size"] = config.pooler_pool_size
         owner.external_pooler = pooler
+
+    if args.command == "transaction":
+        if pooler is None:
+            parser.error("команда transaction требует --pooler <имя>")
+        if config.pooler_mode != "transaction":
+            parser.error("команда transaction требует --pooler-mode transaction")
+        if config.pooler_pool_size * config.pooler_replicas >= TRANSACTION_CLIENTS:
+            parser.error(
+                "для проверки мультиплексирования пул должен быть меньше "
+                f"{TRANSACTION_CLIENTS} серверных соединений: "
+                "--pooler-pool-size * --pooler-replicas < "
+                f"{TRANSACTION_CLIENTS}"
+            )
 
     if args.command in {"install", "all"} and not args.no_install:
         for variant in variants.values():
@@ -763,6 +936,12 @@ def main() -> int:
             parser.error("команда pooler требует --pooler <имя>")
         variant = next(iter(variants.values()))
         pooler_scenario(variant, pooler, report, config)
+
+    if args.command == "transaction":
+        assert pooler is not None
+        variant = next(iter(variants.values()))
+        pooler_scenario(variant, pooler, report, config)
+        transaction_checks(variant, pooler, report, config)
 
     if args.command in {"collect", "all"}:
         for variant in variants.values():

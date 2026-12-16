@@ -2,9 +2,9 @@
 
 Профиль отвечает на вопрос «что стенд держит на нагрузке», а не «переживает
 ли он отказ»: репликации и failover в этом стенде нет. pgbench держит
-постоянные соединения, готовит операторы (`-M prepared`) и пишет один INSERT
-на транзакцию, поэтому TPS и перцентили отражают настоящий клиентский путь,
-а не стоимость нового подключения.
+постоянные соединения, использует выбранный протокол (`simple`, `extended`
+или `prepared`) и пишет один INSERT на транзакцию, поэтому TPS и перцентили
+отражают настоящий клиентский путь, а не стоимость нового подключения.
 
 Один под-генератор упирается в собственный CPU раньше, чем в PostgreSQL,
 поэтому нагрузка раздаётся несколькими подами — по одному на каждый узел,
@@ -36,7 +36,7 @@ log_prefix=/tmp/pgbench
 rm -f "$log_prefix".*
 echo "START $(date +%s.%N)"
 pgbench -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
-  -n -c "$CLIENTS" -j "$JOBS" -T "$DURATION" -M prepared \
+  -n -c "$CLIENTS" -j "$JOBS" -T "$DURATION" -M "$PROTOCOL" \
   --progress=30 \
   -l --log-prefix="$log_prefix" \
   -f /scripts/load.sql
@@ -77,6 +77,9 @@ class LoadConfig:
     secret: str = ""
     # Ванильный PostgreSQL в стенде без TLS.
     sslmode: str = "disable"
+    # Протокол pgbench: simple, extended или prepared. В transaction mode
+    # PgCat не поддерживает prepared statements, поэтому для него нужен simple.
+    protocol: str = "prepared"
     # Режим synchronous_commit для клиентской сессии (issue #65). Пустая
     # строка — дефолт кластера; on/remote_apply/remote_write/local — явный
     # выбор для сравнения стоимости режимов.
@@ -176,6 +179,7 @@ def build_load_manifests(config: LoadConfig) -> list[dict[str, Any]]:
         {"name": "CLIENTS", "value": str(config.clients)},
         {"name": "JOBS", "value": str(config.jobs)},
         {"name": "DURATION", "value": str(config.seconds)},
+        {"name": "PROTOCOL", "value": config.protocol},
     ]
     manifests: list[dict[str, Any]] = [
         {
