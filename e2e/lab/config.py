@@ -43,12 +43,17 @@ class Config:
     # Внешний пулер (poolers/README.md).
     pooler: str = ""
     pooler_replicas: int = 3
+    # Режим пулинга и размер серверного пула на реплику.
+    pooler_mode: str = "session"
+    pooler_pool_size: int = 90
     # Нагрузочный профиль pgbench: TPS и перцентили задержки.
     load_clients: int = 48
     load_jobs: int = 12
     load_seconds: float = 600.0
     load_payload_bytes: int = 4096
     load_generators: int = 0
+    # Протокол pgbench: simple, extended или prepared.
+    load_protocol: str = "prepared"
     # service — прямой сервис экземпляра, pooler — через пулер.
     load_paths: tuple[str, ...] = ("service", "pooler")
     ready_timeout: float = 600.0
@@ -73,12 +78,28 @@ class Config:
         unknown_paths = sorted(set(load_paths) - {"service", "pooler"})
         if unknown_paths:
             raise ValueError(f"неизвестные пути нагрузки: {', '.join(unknown_paths)}")
+        pooler_mode = os.environ.get("E2E_POOLER_MODE", cls.pooler_mode)
+        if pooler_mode not in {"session", "transaction"}:
+            raise ValueError(
+                f"неизвестный режим пулера: {pooler_mode} "
+                "(есть: session, transaction)"
+            )
+        load_protocol = os.environ.get("E2E_LOAD_PROTOCOL", cls.load_protocol)
+        if load_protocol not in {"simple", "extended", "prepared"}:
+            raise ValueError(
+                f"неизвестный протокол нагрузки: {load_protocol} "
+                "(есть: simple, extended, prepared)"
+            )
         return cls(
             namespace=cls.namespace,
             variants=variants,
             target=os.environ.get("E2E_TARGET", cls.target),
             pooler=os.environ.get("E2E_POOLER", cls.pooler),
             pooler_replicas=_env_int("E2E_POOLER_REPLICAS", cls.pooler_replicas),
+            pooler_mode=pooler_mode,
+            pooler_pool_size=_env_int(
+                "E2E_POOLER_POOL_SIZE", cls.pooler_pool_size
+            ),
             load_clients=_env_int("E2E_LOAD_CLIENTS", cls.load_clients),
             load_jobs=_env_int("E2E_LOAD_JOBS", cls.load_jobs),
             load_seconds=_env_float("E2E_LOAD_SECONDS", cls.load_seconds),
@@ -86,6 +107,7 @@ class Config:
                 "E2E_LOAD_PAYLOAD_BYTES", cls.load_payload_bytes
             ),
             load_generators=_env_int("E2E_LOAD_GENERATORS", cls.load_generators),
+            load_protocol=load_protocol,
             load_paths=load_paths,
             ready_timeout=_env_float("E2E_READY_TIMEOUT", cls.ready_timeout),
             report_dir=Path(os.environ.get("E2E_REPORT_DIR", ARTIFACTS_DIR)),

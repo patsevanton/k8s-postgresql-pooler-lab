@@ -19,9 +19,10 @@ from typing import TYPE_CHECKING, Any
 from lab.cluster import KubectlError
 from lab.config import REPO_ROOT
 
-# Плейсхолдеры в манифестах: ${PG_NAMESPACE} и ${PG_UPSTREAM_HOST} общие,
-# остальные у каждой реализации свои. Проверяются на этапе рендера, чтобы
-# опечатка в имени переменной не превращалась в тихо применённый манифест.
+# Плейсхолдеры в манифестах: ${PG_NAMESPACE}, ${PG_UPSTREAM_HOST},
+# ${PG_POOL_MODE} и ${PG_POOL_SIZE} общие, остальные у каждой реализации свои.
+# Проверяются на этапе рендера, чтобы опечатка в имени переменной не
+# превращалась в тихо применённый манифест.
 _PLACEHOLDER = re.compile(r"\$\{[A-Z0-9_]+\}")
 
 if TYPE_CHECKING:  # pragma: no cover - только для подсказок типов
@@ -37,7 +38,6 @@ class PoolerSpec:
     manifest: str
     release: str
     port: int
-    mode: str
     # Селектор подов пулера: по нему считаются пики `kubectl top` и поды для
     # отчёта. Метки манифеста, а не осмысленное имя.
     pod_labels: str
@@ -55,7 +55,6 @@ POOLERS: dict[str, PoolerSpec] = {
         manifest="poolers/pgdog/pgdog.yaml",
         release="pgdog",
         port=6432,
-        mode="session",
         pod_labels="app.kubernetes.io/name=pgdog,app.kubernetes.io/instance=pgdog",
         version="v0.1.68",
         placeholders={
@@ -63,6 +62,8 @@ POOLERS: dict[str, PoolerSpec] = {
             "image": "${PGDOG_IMAGE}",
             "replicas": "${PGDOG_REPLICAS}",
             "upstream": "${PG_UPSTREAM_HOST}",
+            "mode": "${PG_POOL_MODE}",
+            "pool_size": "${PG_POOL_SIZE}",
             "password_json": "${PGDOG_USER_CREDENTIAL}",
         },
     ),
@@ -72,7 +73,6 @@ POOLERS: dict[str, PoolerSpec] = {
         manifest="poolers/odyssey/odyssey.yaml",
         release="odyssey",
         port=6432,
-        mode="session",
         pod_labels=(
             "app.kubernetes.io/name=odyssey,"
             "app.kubernetes.io/instance=odyssey"
@@ -83,6 +83,8 @@ POOLERS: dict[str, PoolerSpec] = {
             "image": "${ODYSSEY_IMAGE}",
             "replicas": "${ODYSSEY_REPLICAS}",
             "upstream": "${PG_UPSTREAM_HOST}",
+            "mode": "${PG_POOL_MODE}",
+            "pool_size": "${PG_POOL_SIZE}",
             "password_quoted": "${ODYSSEY_USER_PASSWORD}",
         },
     ),
@@ -92,7 +94,6 @@ POOLERS: dict[str, PoolerSpec] = {
         manifest="poolers/pgdoorman/pgdoorman.yaml",
         release="pgdoorman",
         port=6432,
-        mode="session",
         pod_labels=(
             "app.kubernetes.io/name=pgdoorman,"
             "app.kubernetes.io/instance=pgdoorman"
@@ -103,6 +104,8 @@ POOLERS: dict[str, PoolerSpec] = {
             "image": "${PGDOORMAN_IMAGE}",
             "replicas": "${PGDOORMAN_REPLICAS}",
             "upstream": "${PG_UPSTREAM_HOST}",
+            "mode": "${PG_POOL_MODE}",
+            "pool_size": "${PG_POOL_SIZE}",
             "password_json": "${PGDOORMAN_USER_PASSWORD}",
             "password_scram": "${PGDOORMAN_PASSWORD_SCRAM}",
         },
@@ -113,7 +116,6 @@ POOLERS: dict[str, PoolerSpec] = {
         manifest="poolers/pgcat/pgcat.yaml",
         release="pgcat",
         port=6432,
-        mode="session",
         pod_labels="app.kubernetes.io/name=pgcat,app.kubernetes.io/instance=pgcat",
         version="v1.2.0",
         placeholders={
@@ -121,6 +123,8 @@ POOLERS: dict[str, PoolerSpec] = {
             "image": "${PGCAT_IMAGE}",
             "replicas": "${PGCAT_REPLICAS}",
             "upstream": "${PG_UPSTREAM_HOST}",
+            "mode": "${PG_POOL_MODE}",
+            "pool_size": "${PG_POOL_SIZE}",
             "password_json": "${PGCAT_USER_PASSWORD}",
             "admin_password_json": "${PGCAT_ADMIN_PASSWORD}",
         },
@@ -185,7 +189,7 @@ class ExternalPooler:
 
     @property
     def mode(self) -> str:
-        return self.spec.mode
+        return self.config.pooler_mode
 
     def pods(self) -> list[str]:
         return sorted(
@@ -228,6 +232,8 @@ class ExternalPooler:
             "image": self.spec.image,
             "replicas": str(self.config.pooler_replicas),
             "upstream": self.variant.service_host,
+            "mode": self.mode,
+            "pool_size": str(self.config.pooler_pool_size),
             "password_json": password_json,
             "admin_password_json": password_json,
             # Odyssey unescapes только \" и не трогает \\, поэтому JSON-строка
@@ -305,6 +311,7 @@ class ExternalPooler:
             "manifest": self.spec.manifest,
             "image": f"{self.spec.image} ({self.spec.version})",
             "mode": self.mode,
+            "pool_size": self.config.pooler_pool_size,
             "port": self.port,
             "host": self.host,
             "upstream": self.variant.service_host,

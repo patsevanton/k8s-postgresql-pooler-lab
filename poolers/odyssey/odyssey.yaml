@@ -64,9 +64,10 @@ data:
             storage_user "lab"
             storage_db "lab"
             storage_password ${ODYSSEY_USER_PASSWORD}
-            # Постоянные соединения: одно серверное на клиента до отключения.
-            pool "session"
-            pool_size 90
+            # Режим и размер пула задаются плейсхолдерами: session — основной
+            # замер, transaction — сценарий проверки транзакционного режима.
+            pool "${PG_POOL_MODE}"
+            pool_size ${PG_POOL_SIZE}
             pool_timeout 10000
             pool_ttl 0
             pool_discard no

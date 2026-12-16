@@ -27,10 +27,10 @@ data:
     [general]
     host = "0.0.0.0"
     port = 6432
-    # По одному серверному соединению на клиента: профиль стенда держит
-    # постоянные сессии, поэтому session честнее transaction.
-    pooler_mode = "session"
-    default_pool_size = 90
+    # Режим и размер пула задаются плейсхолдерами: session — основной замер,
+    # transaction — отдельный сценарий проверки транзакционного режима.
+    pooler_mode = "${PG_POOL_MODE}"
+    default_pool_size = ${PG_POOL_SIZE}
     min_pool_size = 1
     # HTTP /health для readiness и liveness: без него под готов сразу после
     # старта процесса, хотя пул к PostgreSQL ещё не поднят.
@@ -45,8 +45,8 @@ data:
     port = 5432
     database_name = "lab"
     role = "primary"
-    pooler_mode = "session"
-    pool_size = 90
+    pooler_mode = "${PG_POOL_MODE}"
+    pool_size = ${PG_POOL_SIZE}
 
   users.toml: |
     [[users]]

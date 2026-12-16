@@ -54,11 +54,14 @@ upstream. Вместо управляемого кластера с операт
 e2e или правкой `${PG_UPSTREAM_HOST}` в манифесте.
 
 Настройки PostgreSQL подобраны под нагрузочный профиль: `max_connections=400`,
-`shared_buffers=1GB`, PVC 20 ГиБ. Пулер работает в `session` и держит до 90
-серверных соединений на реплику: три реплики пулера и 240 клиентов pgbench
-дают запас. Режим `transaction` в стенде не реализован: он мультиплексирует
-соединения, но ломает состояние сессии, и для него нужен отдельный сценарий
-и другая нагрузка.
+`shared_buffers=1GB`, PVC 20 ГиБ. По умолчанию пулер работает в `session` и
+держит до 90 серверных соединений на реплику: три реплики пулера и 240
+клиентов pgbench дают запас. Режим `transaction` включается флагом
+`--pooler-mode transaction`, а размер пула — `--pooler-pool-size`: манифесты
+получают их через `${PG_POOL_MODE}` и `${PG_POOL_SIZE}`. Сценарий
+`transaction` проверяет атомарность транзакций и мультиплексирование на пуле
+меньше числа клиентов; отдельного сравнительного замера TPS в этом режиме
+пока нет.
 
 ## Требования
 
@@ -150,11 +153,27 @@ e2e рендерит их сам; вручную это делается чер�
 | PgDoorman | `ghcr.io/ozontech/pg_doorman:v3.12.0` | [`poolers/pgdoorman/pgdoorman.yaml`](poolers/pgdoorman/pgdoorman.yaml) | `--pooler pgdoorman` |
 | PgCat | `ghcr.io/postgresml/pgcat:v1.2.0` | [`poolers/pgcat/pgcat.yaml`](poolers/pgcat/pgcat.yaml) | `--pooler pgcat` |
 
-Общие параметры одинаковы у всех: три реплики, порт `6432`, режим `session`,
-пул 90 серверных соединений на реплику, PDB `maxUnavailable: 1` и spread по
-зонам с `matchLabelKeys: [pod-template-hash]`. Последнее важно при раскатке:
-без ключа в расчёт попадают ещё не удалённые поды старого ReplicaSet, и после
-их удаления три реплики остаются в двух зонах (2 + 1 + 0).
+### Отличительные характеристики
+
+Основной замер и таблица результатов ниже — в режиме `session`. Для
+`transaction` есть отдельный сценарий проверки, но сравнительных чисел по нему
+пока нет; отличия ниже собраны из документации проектов, а не из живого
+прогона.
+
+| Реализация | Язык | Режимы | Prepared statements в `transaction` | Админка и метрики | Чем выделяется |
+|---|---|---|---|---|---|
+| PgDog | Rust | `session`, `transaction` | да: глобальный кэш и переименование операторов | admin-БД, OpenMetrics, OTEL | сохраняет `SET` и параметры сессии в `transaction`; балансировка чтения, шардирование, LISTEN/NOTIFY |
+| Odyssey | C | `session`, `transaction` | да: `pool_reserve_prepared_statement yes` | консоль `SHOW`/`reload`, Prometheus через отдельный exporter | PAM/LDAP, TLS, online restart, автоматический rollback брошенных транзакций |
+| PgDoorman | Rust | `session`, `transaction` | да, включая анонимные с кэшем планов | Prometheus `/metrics`, admin-`SHOW`, web-UI | координатор пула, Patroni fallback, graceful binary upgrade, JWT/PAM |
+| PgCat | Rust | `session`, `transaction` | нет: документация советует `SET LOCAL` и `pg_advisory_xact_lock` | admin-БД `pgbouncer`/`pgcat`, Prometheus | read/write split, шардирование и mirroring (experimental); проект заморожен |
+
+Общие параметры по умолчанию одинаковы у всех: три реплики, порт `6432`,
+режим `session`, пул 90 серверных соединений на реплику, PDB
+`maxUnavailable: 1` и spread по зонам с `matchLabelKeys: [pod-template-hash]`.
+Режим и размер пула можно переопределить флагами `--pooler-mode` и
+`--pooler-pool-size`. Последнее важно при раскатке: без ключа в расчёт
+попадают ещё не удалённые поды старого ReplicaSet, и после их удаления три
+реплики остаются в двух зонах (2 + 1 + 0).
 
 Ручная установка на примере PgDog:
 
@@ -163,6 +182,8 @@ export PG_NAMESPACE=postgresql-lab
 export PGDOG_IMAGE=ghcr.io/pgdogdev/pgdog:v0.1.68
 export PGDOG_REPLICAS=3
 export PG_UPSTREAM_HOST=pg-0.postgresql-lab.svc.cluster.local
+export PG_POOL_MODE=session
+export PG_POOL_SIZE=90
 export PGDOG_USER_CREDENTIAL="$(kubectl -n postgresql-lab get secret pg-lab \
   -o jsonpath='{.data.password}' | base64 -d | jq -Rs .)"
 envsubst < poolers/pgdog/pgdog.yaml | kubectl apply -f -
@@ -171,7 +192,9 @@ kubectl rollout status deployment/pgdog -n postgresql-lab --timeout=300s
 
 У остальных реализаций имена переменных свои (`ODYSSEY_IMAGE`,
 `PGDOORMAN_REPLICAS`, `PGCAT_IMAGE` и т.д.) — полный список в шапке каждого
-манифеста и в `PoolerSpec.placeholders`. Пароль подставляется по-разному:
+манифеста и в `PoolerSpec.placeholders`. Общие для всех подстановки —
+`${PG_NAMESPACE}`, `${PG_UPSTREAM_HOST}`, `${PG_POOL_MODE}` и
+`${PG_POOL_SIZE}`. Пароль подставляется по-разному:
 
 - **PgDog и PgCat** — JSON-строкой (`jq -Rs .`). Экранирование JSON и TOML для
   кавычек и обратных косых черт совпадает, поэтому пароль с спецсимволами не
@@ -209,6 +232,8 @@ cd e2e
 python3 run.py install                       # три экземпляра PostgreSQL
 python3 run.py install --pooler odyssey      # PostgreSQL и Odyssey
 python3 run.py pooler  --pooler odyssey      # только пулер и проверка пути
+python3 run.py transaction --pooler odyssey \
+  --pooler-mode transaction --pooler-pool-size 1   # проверка transaction
 python3 run.py collect --pooler odyssey      # версия, запись, PDB
 python3 run.py load    --pooler odyssey      # TPS и перцентили
 python3 run.py all     --pooler odyssey      # install + collect
@@ -218,6 +243,13 @@ python3 run.py all     --pooler odyssey      # install + collect
 меняются. `--pooler` ставится на один экземпляр за прогон: пулер смотрит на
 сервис `pg-N`, и смешивать в замере несколько upstream нельзя. `install` и
 `pooler` ставят пулер; `collect` и `load` только используют уже поставленный.
+Сценарий `transaction` сам переустанавливает пулер с указанными `--pooler-mode`
+и `--pooler-pool-size`, затем проверяет `BEGIN/ROLLBACK`, `BEGIN/COMMIT` и
+мультиплексирование: 12 клиентов pgbench при пуле меньше 12 серверных
+соединений. Нагрузку в transaction mode можно снять отдельно:
+`python3 run.py load --pooler <имя> --pooler-mode transaction --pooler-pool-size 1`
+(для PgCat добавьте `--load-protocol simple`: prepared statements в transaction
+он не поддерживает).
 
 Путь нагрузки `service` идёт напрямую в `pg-N:5432`, путь `pooler` — через
 пулер. Базовое сравнение: `load` без `--pooler` даёт прямой путь, `load
@@ -313,7 +345,9 @@ p95 — 28.7–29.3 мс против 32.5–35.6 мс: входящие под�
 прогонами. Поведение при установке и удалении пода тоже одинаковое.
 Отличаются детали конфигурации: PgDoorman принимает только SCRAM-верификатор,
 Odyssey не умеет пароль с двойной кавычкой или переводом строки, последний
-релиз PgCat — `0.2.5` от 11.11.2024, проект заморожен.
+релиз PgCat — `0.2.5` от 11.11.2024, проект заморожен. Сводка отличий по
+документации проектов — в таблице
+[«Отличительные характеристики»](#отличительные-характеристики).
 
 **5. Что происходит с клиентами, когда удаляют под пулера?**
 
@@ -323,13 +357,15 @@ Deployment возвращается в готовность сам. Три ре�
 
 **6. Одинаковы ли требования к установке и аутентификации?**
 
-Установка одинаковая: три реплики, порт `6432`, `session`, по 90 серверных
-соединений на реплику. Аутентификация отличается способом передачи пароля:
+Установка одинаковая: три реплики, порт `6432`, по умолчанию `session` и 90
+серверных соединений на реплику; режим и размер пула задаются флагами
+`--pooler-mode` и `--pooler-pool-size`. Аутентификация отличается способом
+передачи пароля:
 PgDog и PgCat берут JSON-строку, Odyssey — строку в двойных кавычках,
 PgDoorman — SCRAM-SHA-256-верификатор.
 
 Границы замера — в разделе [Ограничения](#ограничения): один прогон без
-повторов, только `session`, без репликации, failover и TLS.
+повторов, основной замер только в `session`, без репликации, failover и TLS.
 
 ## Ограничения
 
@@ -342,9 +378,10 @@ PgDoorman — SCRAM-SHA-256-верификатор.
   с оператором или Patroni.
 - **Один пулер за прогон.** Сравнение нескольких реализаций — это отдельные
   прогоны на одном и том же экземпляре.
-- **Только `session`.** `transaction` даёт мультиплексирование, но ломает
-  состояние сессии и подготовленные выражения; для него нужен отдельный
-  сценарий и другая нагрузка.
+- **Основной замер — только `session`.** В `transaction` есть сценарий
+  проверки атомарности и мультиплексирования, а нагрузку можно запустить
+  флагом `--pooler-mode transaction`, но таблица результатов выше — только
+  `session`: отдельного сравнительного замера TPS в `transaction` пока нет.
 - **Нет TLS.** Клиенты ходят с `sslmode=disable`, сертификаты не
   генерируются: проверяется пулер, а не настройка TLS.
 - **Нет read/write split.** PgDog умеет раздавать чтение по репликам, но

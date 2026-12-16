@@ -45,12 +45,13 @@ data:
         server_host: "${PG_UPSTREAM_HOST}"
         server_port: 5432
         server_database: "lab"
-        # Постоянные соединения: одно серверное на клиента до отключения.
-        pool_mode: "session"
+        # Режим и размер пула задаются плейсхолдерами: session — основной
+        # замер, transaction — сценарий проверки транзакционного режима.
+        pool_mode: "${PG_POOL_MODE}"
         users:
           - username: "lab"
             password: "${PGDOORMAN_PASSWORD_SCRAM}"
-            pool_size: 90
+            pool_size: ${PG_POOL_SIZE}
             # Пулер сам представляется PostgreSQL пользователем lab:
             # passthrough здесь не нужен, потому что клиентский пароль
             # хранится только верификатором.
